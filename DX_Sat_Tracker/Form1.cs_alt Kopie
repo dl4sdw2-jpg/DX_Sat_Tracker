@@ -1,0 +1,4405 @@
+﻿// DX Sat Tracker – eigenständiges Programm
+// Oberfläche + Rotorsteuerung von DX Rotator Control
+// Satelliten-Tracking mit AMSAT-TLEs (Update alle 24 h oder über Kontextmenü)
+
+// Rotor Anzeige drehen mit doppelklick, elevation wenn 
+//
+// Zeigt bis zu 10 Satelliten gleichzeitig an
+// Für Bekannte Satelliten werden die Up und Downloadfrequenzen (und Betriebsart) und die Bakenfrequenz angezeigt.
+// Wechsel über doppelklick auf die Transponder-Zeile
+// Autotrack (Verfolgung mit rotor) für den ausgewählten satelliten möglich. Doppelklick, Kontextmenü. 
+// Abschalten auch über die Satinfo-Box (klick auf den schriftzug)
+// AZ/EL Box mit entsprechenden Infos
+// Pass-Liste zeigt die nächsten 10 Überflüge der ausgewählten sats an
+// Transponderliste wird über INI gesteuert. zusätzlich erscheint info beim Satellitennamen in der satbox
+
+// fehlt noch:
+
+
+// Im endausbau kommt noch eine dopplershift korrektur mit Steuerung des Transceivers hinzu
+//Steuerung über dxlab commander erstmal<:
+//erste schritte für die catsteuerung sind gemacht. in einer radiobox werden die vfos gezeigt (bei dxlab verbindung)
+//der mode lässt sich noch nicht getrennt einstellen
+//
+// cat steuerung über commander funktioniert für den tx-vfo.
+// rx funktioniert mit rigctl-server und SDR++
+// sync-funktion synchronisiert die beiden vfo, je nachdem ob der transponder invertiert oder nicht.
+//
+//Doppler-Korrektur ist eingebaut muss aber noch getestet werden.
+
+//rigctl auch für tx seite vorbereitet
+
+
+
+
+using System;
+using System.Diagnostics;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.IO.Ports;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Xml.Linq;
+using Timer = System.Windows.Forms.Timer;
+using System.Globalization;
+
+namespace DX_Sat_Tracker
+{
+    public partial class Form1 : Form
+    {
+        // --- Karte ---
+        private Bitmap imgDay, imgNight, imgBackground;
+        private string dayPath = "day.jpg";
+        private string nightPath = "night.jpg";
+        private double lonOffset = 0;
+        private Point mousePos = Point.Empty;
+
+        // --- QTH / Config ---
+        private string myCall = "NOCALL";
+        private string homeLocator = "JO31";
+        private string comPortName = "COM12";
+        private int comBaudRate = 1200;
+        private string cmdQuery = "C\r";
+        private string cmdMove = "M{0:D3}\r";
+
+        // --- Rotor ---
+        private SerialPort rotorPort;
+        private Timer rotorUpdateTimer;
+        private double actualRotorHeading = 0;
+        private double targetHeading = -1;
+        private bool isRotating = false;
+        private Rectangle gearBtnRect;
+        private Dictionary<string, RotorPreset> rotorPresets = new Dictionary<string, RotorPreset>();
+
+        // --- UDP ---
+        private UdpClient udpClient;
+        private IPEndPoint lastUdpSender;
+        private IPEndPoint fixedUdpTarget;
+        private bool udpEnabled = true;
+        private int udpPort = 12040;
+        private string udpTargetIp = "127.0.0.1";
+
+        // --- Satelliten ---
+      
+        private Timer satUpdateTimer;
+        private Timer tleCheckTimer;
+        private Rectangle satInfoRect;          // für Rechtsklick-Auswahl
+        private AmateurSatellite hoveredSat;   // Footprint unter der Maus
+        private bool autoTrack = false;        // Rotor folgt ausgewähltem Sat
+
+        // --- UI-Kontextmenü ---
+        private ContextMenuStrip satSelectMenu;
+
+        // Bis zu 10 Satelliten, die auf der Karte angezeigt werden
+        private List<AmateurSatellite> displayedSats = new List<AmateurSatellite>();
+        private const int MaxDisplayedSats = 10;
+        //Sync Button
+        private Rectangle btnSyncRect;
+       
+        private bool syncVfos = false;              // Kopplung ein/aus
+      
+        private bool _syncUpdating = false;         // Rekursion verhindern
+
+
+        private bool _fdtInitialized = false;
+        private bool _fdtFirstRun = true;
+
+
+        // --- TX-Quelle (analog zu RX) ---
+        private string txSource = "Commander";   // Commander / Rigctl
+        private string txRigctlHost = "127.0.0.1";
+        private int txRigctlPort = 4532;
+
+
+        private bool txFreqOutOfPassband = false;   // für rote Anzeige
+
+
+        // AZ/EL Display
+        private SerialPort elevPort;
+        private string cmdMoveElev = "E{0:D3}\r"; // Beispiel
+        private double actualElevation = 0;
+
+        private bool showElevPanel = false;
+        private Rectangle upRect;
+        private Rectangle downRect;
+
+        private Rectangle freqClickRect;
+        private Rectangle autoTrackClickRect;
+
+        // --- Elevation (optional, zweiter Port oder gleicher) ---
+        private string elevPortName = "";          // leer = kein Elev-Rotor
+        private int elevBaudRate = 1200;
+        private string cmdQueryElev = "";          // z.B. "B\r" oder leer
+       private bool elevSamePort = false;         // true = Befehle über rotorPort
+
+
+        private SatelliteManager satManager = new SatelliteManager();
+        // Temporäre Speicher für die geladene Satelliten-Auswahl
+        private string pendingSelectedSat = "";
+        private int pendingTransponder = 1;
+        private string[] pendingTrackedSats = new string[0];
+
+        public Rectangle RowRect;
+
+        private Rectangle btnTransponderRect;
+
+        // RX
+        private IRxController rxController = null;
+        private string rxSource = "None";          // None / Commander / Rigctl / SDR
+        private bool rxUseSameAsTx = false;
+        private string rxRigctlHost = "127.0.0.1";
+        private int rxRigctlPort = 4532;
+
+
+        // Art der angezeigten Frequenz im Sat-Info
+        private enum SatFreqKind { Transponder, Beacon }
+        private SatFreqKind currentSatFreqKind = SatFreqKind.Transponder;
+
+        /// <summary>Index des im Sat-Info angezeigten Transponders.</summary>
+        private int selectedTransponderIndex = 0;
+
+        private DateTime lastPassCalc = DateTime.MinValue;
+
+        // Pass-Liste (rechts ausklappbar)
+        private bool passListExpanded = false;
+        private Rectangle passListToggleRect;   // Klickfläche „▶/◀“
+        private Rectangle passListPanelRect;
+        private List<PassEntry> upcomingPasses = new List<PassEntry>();
+        private DateTime lastPassListCalc = DateTime.MinValue;
+      
+        //Sat-Tooltip
+        private ToolTip satToolTip = new ToolTip();
+        private Rectangle satNameHoverRect;
+        private string lastHoveredSatName = "";
+
+        // --- Radio / Doppler (links ausklappbar) ---
+        private bool radioPanelExpanded = false;
+        private Rectangle radioToggleRect;
+        private Rectangle radioPanelRect;
+
+        private Rectangle txFreqRect;
+        private Rectangle rxFreqRect;
+        private Rectangle txModeRect;
+        private Rectangle rxModeRect;
+
+        private double manualTxMHz = 0;
+        private double manualRxMHz = 0;
+        private string txMode = "USB";
+        private string rxMode = "USB";
+
+        // --- Doppler Modi  ---
+        private enum DopplerMode { Off, RxOnly, TxOnly, Fdt }
+        private DopplerMode dopplerMode = DopplerMode.Off;
+
+        // --- Test-Schalter für Offline-Tests ---
+        private bool forceTestRadio = true; // Auf 'true' setzen, um CAT/Radio-Steuerung auch ohne aktiven Pass zu testen!
+
+        // --- UI Buttons im Radio Panel ---
+        private Rectangle dopplerRxBtnRect;
+        private Rectangle dopplerTxBtnRect;
+        private Rectangle dopplerFdtBtnRect; // Neu für FDT
+
+        private Rectangle dopplerBtnRect;
+        private ContextMenuStrip dopplerMenu;
+
+
+        private double dopplerTxHz = 0;
+        private double dopplerRxHz = 0;
+        private DateTime lastDopplerUpdate = DateTime.MinValue;
+
+        /// <summary>Uncorrected RX carrier the user wants to track (beacon, passband offset, etc.).</summary>
+        private double _dopplerRxReferenceHz = 0;
+        /// <summary>Uncorrected TX carrier the user wants to track.</summary>
+        private double _dopplerTxReferenceHz = 0;
+        private AmateurSatellite _dopplerTrackedSat = null;
+
+        private bool _updatingFromDoppler = false;
+        private bool _dopplerUpdating = false;
+        private bool _manualFrequencyChange = false;
+
+        private double displayTxMHz = 0;
+        private double displayRxMHz = 0;
+
+        // Commander (neu, sauber)
+       private CommanderTcpClient _tcp;
+       private CommanderUdpListener _udp;
+        private DateTime _ignoreRadioInfoUntil = DateTime.MinValue;
+        private bool _updatingFromRadio = false;
+        private DateTime _lastManualChange = DateTime.MinValue;
+
+        private enum LastManualVfo { None, Rx, Tx }
+       
+        private ITxController radio;
+     
+        private Rectangle btnTxUpRect, btnTxDownRect, btnBandRect;
+       
+        private class PassEntry
+        {
+            public AmateurSatellite Sat;
+            public DateTime Aos;
+            public DateTime Los;
+            public double AosAz;
+            public double LosAz;
+            public double MaxEl;
+            public Rectangle RowRect;   // für Klick
+        }
+
+        public Form1()
+        {
+            LoadConfig();
+            LoadRotorPresets();
+
+            InitializeComponent();
+            InitDopplerMenu();
+            this.Text = $"DX Sat Tracker – {myCall}";
+            this.DoubleBuffered = true;
+            this.FormBorderStyle = FormBorderStyle.Sizable;
+            this.ClientSize = new Size(1024, 512);
+            this.MinimumSize = new Size(800, 500);
+            this.MaximizeBox = true;
+
+            //radio = new DxLabCommanderController();
+            //radio.FrequencyChanged += OnTxFrequencyChanged;
+
+
+            //radio.ModeChanged += () =>
+            //{
+            //    if (IsHandleCreated)
+            //    {
+            //        BeginInvoke(new Action(() =>
+            //        {
+            //            if (DateTime.UtcNow < _ignoreRadioInfoUntil) return;
+            //            if (!string.IsNullOrEmpty(radio.CurrentMode))
+            //                txMode = radio.CurrentMode;
+            //            // rxMode hier NICHT mehr setzen!
+            //            Invalidate();
+            //        }));
+            //    }
+            //};
+
+
+            //radio.StartRadioInfoListener();
+            InitTxController();
+    
+            InitRxController();
+
+            var (latH, lonH) = LocatorToCoords(homeLocator);
+            lonOffset = lonH;
+            this.Load += Form1_Load;
+            LoadImages();
+            UpdateGlobalMap();
+
+            // Rotor
+            rotorPort = new SerialPort(comPortName, comBaudRate, Parity.None, 8, StopBits.One);
+            try { rotorPort.Open(); }
+            catch (Exception ex) { MessageBox.Show($"Rotor ({comPortName}): " + ex.Message); }
+
+            // Elevations-Rotor
+            if (elevSamePort)
+            {
+                elevPort = rotorPort;   // gleicher Port, andere Befehle
+            }
+            else if (!string.IsNullOrWhiteSpace(elevPortName))
+            {
+                elevPort = new SerialPort(elevPortName, elevBaudRate, Parity.None, 8, StopBits.One);
+                try { elevPort.Open(); }
+                catch (Exception ex)
+                {
+                    MessageBox.Show($"Elev-Rotor ({elevPortName}): " + ex.Message);
+                    elevPort = null;
+                }
+            }
+      
+
+            rotorUpdateTimer = new Timer { Interval = 2000 };
+            rotorUpdateTimer.Tick += (s, e) => QueryRotorPosition();
+            rotorUpdateTimer.Start();
+
+            if (udpEnabled) StartUdpServer();
+
+            // Satelliten-Timer (1 s)
+            satUpdateTimer = new Timer { Interval = 1000 };
+            satUpdateTimer.Tick += (s, e) =>
+            {
+                UpdateAllSatellites();
+                this.Invalidate();
+            };
+            satUpdateTimer.Start();
+
+            // TLE-Check alle 30 Minuten (lädt nur wenn > 24 h alt)
+            tleCheckTimer = new Timer { Interval = 30 * 60 * 1000 };
+            tleCheckTimer.Tick += async (s, e) => await EnsureTlesAsync(false);
+            tleCheckTimer.Start();
+
+            // Events
+            this.MouseMove += Form1_MouseMove;
+            this.MouseClick += Form1_MouseClick;
+            this.MouseDoubleClick += Form1_MouseDoubleClick;
+            this.Shown += async (s, e) => await EnsureTlesAsync(false);
+
+            // Uhr / Karte-Update
+            var clockTimer = new Timer { Interval = 1000 };
+            clockTimer.Tick += (s, e) =>
+            {
+                this.Invalidate();
+                if (DateTime.UtcNow.Second == 0) UpdateGlobalMap();
+            };
+            clockTimer.Start();
+        }
+        // =====================================================================
+        //  TLE laden / aktualisieren (max. 1× pro Tag)
+        // =====================================================================
+
+        // Event-Handler
+        private void OnRadioInfoReceived(object sender, CommanderUdpListener.RadioInfoEventArgs e)
+        {
+            // 1. Thread-wechsel auf den UI-Hauptthread
+            if (this.InvokeRequired)
+            {
+                this.BeginInvoke(new Action(() => OnRadioInfoReceived(sender, e)));
+                return;
+            }
+
+            // 2. Blockierung prüfen (falls manuell umgeschaltet wurde)
+            if (DateTime.UtcNow < _ignoreRadioInfoUntil) return;
+
+            // 3. Frequenzen & Mode aktualisieren
+            if (e.RxHz > 0) displayRxMHz = e.RxHz / 1e6;
+            if (e.TxHz > 0) displayTxMHz = e.TxHz / 1e6;
+
+            // Mode nur aktualisieren, wenn ein gültiger Wert empfangen wurde
+            if (!string.IsNullOrEmpty(e.Mode))
+            {
+                rxMode = e.Mode;
+                txMode = e.Mode;
+            }
+
+            Invalidate(); // Form neu zeichnen
+        }
+        private void InitDopplerMenu()
+        {
+            dopplerMenu = new ContextMenuStrip();
+
+            dopplerMenu.Items.Add("None", null, (s, e) => SetDopplerMode(DopplerMode.Off));
+            dopplerMenu.Items.Add("Rx Only", null, (s, e) => SetDopplerMode(DopplerMode.RxOnly));
+            dopplerMenu.Items.Add("Tx Only", null, (s, e) => SetDopplerMode(DopplerMode.TxOnly));
+            dopplerMenu.Items.Add("FDT", null, (s, e) => SetDopplerMode(DopplerMode.Fdt));
+        }
+
+        private void SetDopplerMode(DopplerMode mode)
+        {
+            dopplerMode = mode;
+            _dopplerRxReferenceHz = 0;
+            _dopplerTxReferenceHz = 0;
+
+            if (mode == DopplerMode.RxOnly)
+                CaptureDopplerRxReference();
+            else if (mode == DopplerMode.TxOnly)
+                CaptureDopplerTxReference();
+            else if (mode == DopplerMode.Fdt)
+            {
+                _fdtInitialized = false;
+                _fdtFirstRun = true;
+                CaptureFdtReferences();
+            }
+
+            if (mode != DopplerMode.Off)
+                ApplyDopplerAndSend(force: true);
+
+            Invalidate();
+        }
+
+        private void CaptureDopplerRxReference()
+        {
+            if (rxController != null && rxController.CurrentHz > 0)
+                _dopplerRxReferenceHz = rxController.CurrentHz;
+            else if (displayRxMHz > 0.05)
+                _dopplerRxReferenceHz = displayRxMHz * 1e6;
+            else if (satManager.Selected != null)
+            {
+                satManager.Selected.GetActiveFrequenciesMHz(out _, out double dn);
+                if (dn > 0) _dopplerRxReferenceHz = dn * 1e6;
+            }
+        }
+
+        private void CaptureDopplerTxReference()
+        {
+            if (radio != null && radio.CurrentHz > 0)
+                _dopplerTxReferenceHz = radio.CurrentHz;
+            else if (displayTxMHz > 0.05)
+                _dopplerTxReferenceHz = displayTxMHz * 1e6;
+            else if (satManager.Selected != null)
+            {
+                satManager.Selected.GetActiveFrequenciesMHz(out double up, out _);
+                if (up > 0) _dopplerTxReferenceHz = up * 1e6;
+            }
+        }
+
+        private double GetDopplerRxReferenceHz(AmateurSatellite sat)
+        {
+            if (_dopplerRxReferenceHz > 0)
+                return _dopplerRxReferenceHz;
+
+            if (rxController != null && rxController.CurrentHz > 0)
+                return rxController.CurrentHz;
+            if (displayRxMHz > 0.05)
+                return displayRxMHz * 1e6;
+
+            sat.GetActiveFrequenciesMHz(out _, out double dn);
+            return dn * 1e6;
+        }
+
+        private void CaptureFdtReferences()
+        {
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid) return;
+
+            // Gewünschte Position im Downlink-Passband (uncorrected, Stand bei FDT-Start)
+            if (rxController != null && rxController.CurrentHz > 0)
+                _dopplerRxReferenceHz = rxController.CurrentHz;
+            else if (displayRxMHz > 0.05)
+                _dopplerRxReferenceHz = displayRxMHz * 1e6;
+            else
+            {
+                sat.GetActiveFrequenciesMHz(out _, out double dn);
+                if (dn > 0) _dopplerRxReferenceHz = dn * 1e6;
+            }
+
+            // Zugehörige Position im Uplink-Passband (gekoppelt über Transponder-Mapping)
+            UpdateFdtTxReferenceFromRx(sat);
+        }
+
+        /// <summary>
+        /// Berechnet die nominale TX-Referenz aus der RX-Referenz (Passband-Position halten).
+        /// </summary>
+        private void UpdateFdtTxReferenceFromRx(AmateurSatellite sat)
+        {
+            if (sat == null || _dopplerRxReferenceHz <= 0) return;
+
+            double rxNominalMHz = _dopplerRxReferenceHz / 1e6;
+            if (TryCalcPairedTx(sat, rxNominalMHz, out double txNominalMHz) && txNominalMHz > 0)
+                _dopplerTxReferenceHz = txNominalMHz * 1e6;
+        }
+
+        private double GetDopplerTxReferenceHz(AmateurSatellite sat)
+        {
+            if (_dopplerTxReferenceHz > 0)
+                return _dopplerTxReferenceHz;
+
+            // FDT: TX-Referenz aus gekoppelter RX-Passband-Position ableiten
+            if (dopplerMode == DopplerMode.Fdt && _dopplerRxReferenceHz > 0)
+            {
+                if (TryCalcPairedTx(sat, _dopplerRxReferenceHz / 1e6, out double txMHz) && txMHz > 0)
+                    return txMHz * 1e6;
+            }
+
+            if (radio != null && radio.CurrentHz > 0)
+                return radio.CurrentHz;
+            if (displayTxMHz > 0.05)
+                return displayTxMHz * 1e6;
+
+            sat.GetActiveFrequenciesMHz(out double up, out _);
+            return up * 1e6;
+        }
+
+        /// <summary>
+        /// Manual VFO move while Doppler is active: keep passband offset, not transponder center.
+        /// </summary>
+        private void UpdateDopplerReferenceFromManualRx(AmateurSatellite sat)
+        {
+            if (sat == null || !sat.IsValid || rxController == null) return;
+            double currentHz = rxController.CurrentHz;
+            if (currentHz <= 0) return;
+            _dopplerRxReferenceHz = currentHz - sat.GetDopplerShiftHz(currentHz);
+
+            if (dopplerMode == DopplerMode.Fdt)
+                UpdateFdtTxReferenceFromRx(sat);
+        }
+
+        private void UpdateDopplerReferenceFromManualTx(AmateurSatellite sat)
+        {
+            if (sat == null || !sat.IsValid || radio == null) return;
+            double currentHz = radio.CurrentHz;
+            if (currentHz <= 0) return;
+            _dopplerTxReferenceHz = currentHz + sat.GetDopplerShiftHz(currentHz);
+
+            if (dopplerMode == DopplerMode.Fdt && TryCalcPairedRx(sat, _dopplerTxReferenceHz / 1e6, out double rxMHz) && rxMHz > 0)
+                _dopplerRxReferenceHz = rxMHz * 1e6;
+        }
+
+        private void RestoreTrackedSatellites(IEnumerable<string> names)
+        {
+            if (names == null || !names.Any() || satManager?.Satellites == null)
+                return;
+
+            var nameSet = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+
+            displayedSats.Clear();
+
+            foreach (var sat in satManager.Satellites)
+            {
+                bool match = nameSet.Any(n =>
+                    n.Equals(sat.Name, StringComparison.OrdinalIgnoreCase) ||
+                    sat.Name.StartsWith(n, StringComparison.OrdinalIgnoreCase) ||
+                    n.StartsWith(sat.Name, StringComparison.OrdinalIgnoreCase)
+                );
+
+                if (match && !displayedSats.Contains(sat))
+                {
+                    displayedSats.Add(sat);
+                }
+            }
+        }
+
+        private async Task EnsureTlesAsync(bool force)
+        {
+            // Falls TLEs aus dem Internet/Cache neu eingelesen werden:
+            var (ok, msg) = await satManager.EnsureTlesUpToDateAsync(force);
+
+            // INI-Daten erneut zuweisen, falls TLEs frisch von AMSAT geladen wurden
+            string iniPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "satellite.ini");
+            if (File.Exists(iniPath))
+            {
+                satManager.LoadSatelliteDatabase(iniPath);
+                var rs = satManager.Satellites?
+    .FirstOrDefault(s => s.Name.IndexOf("RS-44", StringComparison.OrdinalIgnoreCase) >= 0
+                      || s.Name.IndexOf("RS44", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (rs != null)
+                    Debug.WriteLine($"[CHECK] {rs.Name} Invert={rs.Invert} UPbw={rs.UplinkBandwidthMHz} DNbw={rs.DownlinkBandwidthMHz}");
+            }
+
+            if (this.IsHandleCreated)
+            {
+                this.BeginInvoke(new Action(() =>
+                {
+                    this.Text = $"DX Sat Tracker – {myCall}  |  {msg}";
+                    if (ok)
+                        InitDisplayedSats();
+                    if (!ok)
+                        MessageBox.Show(msg, "TLE-Update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    Invalidate();
+                }));
+            }
+        }
+
+
+        protected override async void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+
+            try
+            {
+                string iniPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "satellite.ini");
+                satManager.LoadSatelliteDatabase(iniPath);
+
+                var result = await satManager.EnsureTlesUpToDateAsync(false);
+
+               
+                InitDisplayedSats();          
+
+                UpdateSatelliteListUI();
+                Invalidate();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Fehler beim Laden der Daten:\n{ex.Message}",
+                                "Fehler", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        private void UpdateSatelliteListUI()
+        {
+          
+        }
+        private static double ReadDouble(string value)
+    {
+        double.TryParse(value,
+            NumberStyles.Float,
+            CultureInfo.InvariantCulture,
+            out double d);
+
+        return d;
+    }
+
+    private static int ReadInt(string value)
+    {
+        int.TryParse(value, out int i);
+        return i;
+    }
+
+    private static bool ReadBool(string value)
+    {
+        bool.TryParse(value, out bool b);
+        return b;
+    }
+
+
+
+        private void InitDisplayedSats()
+        {
+            if (displayedSats == null)
+                displayedSats = new List<AmateurSatellite>();
+
+            displayedSats.Clear();
+
+            if (satManager.Satellites == null || satManager.Satellites.Count == 0)
+                return;
+
+            // 1. Prefer the satellites that were saved in the INI
+            if (pendingTrackedSats != null && pendingTrackedSats.Length > 0)
+            {
+                RestoreTrackedSatellites(pendingTrackedSats);
+            }
+
+            // 2. Fallback only when nothing was restored
+            if (displayedSats.Count == 0)
+            {
+                string[] prefer = {
+            "ISS", "AO-91", "SO-50", "FO-29", "RS-44",
+            "AO-73", "PO-101", "AO-07", "NO-44", "LILACSAT-2"
+        };
+
+                foreach (var name in prefer)
+                {
+                    if (displayedSats.Count >= MaxDisplayedSats) break;
+                    var s = satManager.Satellites.FirstOrDefault(x =>
+                        x.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                    if (s != null && !displayedSats.Contains(s))
+                        displayedSats.Add(s);
+                }
+
+                foreach (var s in satManager.Satellites)
+                {
+                    if (displayedSats.Count >= MaxDisplayedSats) break;
+                    if (!displayedSats.Contains(s))
+                        displayedSats.Add(s);
+                }
+            }
+
+            // 3. Restore the selected satellite from INI (most important!)
+            if (!string.IsNullOrWhiteSpace(pendingSelectedSat))
+            {
+                satManager.SelectSatelliteByName(pendingSelectedSat);
+                if (satManager.Selected != null)
+                {
+                    satManager.Selected.ActiveTransponder = pendingTransponder;
+
+                    // make sure it is also on the map
+                    if (!displayedSats.Contains(satManager.Selected) &&
+                        displayedSats.Count < MaxDisplayedSats)
+                    {
+                        displayedSats.Add(satManager.Selected);
+                    }
+                }
+            }
+
+            // 4. Final fallback if still nothing selected
+            if (satManager.Selected == null || !displayedSats.Contains(satManager.Selected))
+                satManager.Selected = displayedSats.FirstOrDefault();
+
+            // Tracks
+            DateTime utc = DateTime.UtcNow;
+            foreach (var sat in displayedSats)
+                sat.ComputeGroundTrack(utc);
+        }
+
+        private void UpdateUpcomingPasses()
+        {
+            var (latH, lonH) = LocatorToCoords(homeLocator);
+            DateTime utc = DateTime.UtcNow;
+            if (utc.Kind != DateTimeKind.Utc)
+                utc = DateTime.SpecifyKind(utc, DateTimeKind.Utc);
+
+            var list = new List<PassEntry>();
+
+            foreach (var sat in GetSatsToDraw())
+            {
+                if (!sat.IsValid) continue;
+
+                // Nächsten Pass berechnen (oder bereits berechneten nutzen)
+                sat.ComputeNextPass(latH, lonH, utc, minElDeg: 0.0);
+                if (!sat.NextAos.HasValue) continue;
+
+                // Nur „sichtbare“ Überflüge: MaxEl > 0 (bzw. > 5° filtern)
+                if (sat.NextMaxEl < 1.0) continue;
+
+                list.Add(new PassEntry
+                {
+                    Sat = sat,
+                    Aos = sat.NextAos.Value,
+                    Los = sat.NextLos ?? sat.NextAos.Value.AddMinutes(10),
+                    AosAz = sat.NextAosAz,
+                    LosAz = sat.NextLosAz,
+                    MaxEl = sat.NextMaxEl
+                });
+            }
+
+            upcomingPasses = list
+                .OrderBy(p => p.Aos)
+                .Take(15)
+                .ToList();
+
+            lastPassListCalc = utc;
+        }
+
+        private void UpdateAllSatellites()
+        {
+            //Ausgeblendet um für debugzwecke das Panel zu sehen
+            //if (autoTrack && satManager.Selected != null && satManager.Selected.Visible)
+            //    showElevPanel = true;
+            //else
+            //    showElevPanel = false;
+
+            // Debug: Panel immer sichtbar
+            showElevPanel = true;
+            
+            // EL-Wert vom Satelliten anzeigen, wenn kein Rotor
+            if (elevPort == null && !elevSamePort && satManager.Selected != null)
+                actualElevation = Math.Max(0, satManager.Selected.El);
+
+            var sats = GetSatsToDraw();
+            var (latH, lonH) = LocatorToCoords(homeLocator);
+            DateTime utc = DateTime.UtcNow;
+            if (utc.Kind != DateTimeKind.Utc)
+                utc = DateTime.SpecifyKind(utc, DateTimeKind.Utc);
+
+            // Ausgewählten Satelliten immer aktualisieren (RangeRate für Doppler)
+            var selected = satManager.Selected;
+            if (selected != null && selected.IsValid)
+                selected.UpdatePosition(latH, lonH, utc);
+
+            foreach (var sat in sats)
+            {
+                if (sat == selected) continue;
+                sat.UpdatePosition(latH, lonH, utc);
+                if (sat.GroundTrack == null || sat.GroundTrack.Count == 0 || utc.Second % 10 == 0)
+                    sat.ComputeGroundTrack(utc);
+            }
+
+            if (selected != null && sats.Contains(selected) &&
+                (selected.GroundTrack == null || selected.GroundTrack.Count == 0 || utc.Second % 10 == 0))
+            {
+                selected.ComputeGroundTrack(utc);
+            }
+
+            if (sats.Count == 0 && selected == null) return;
+
+            UpdateDopplerDisplay();
+
+            if (satManager.Selected != null)
+            {
+                ApplyDopplerAndSend();
+            }
+            var sel = satManager.Selected;
+            if (sel != null && sel.IsValid)
+            {
+                // Beim ersten Mal sofort, danach alle 20 s
+                if (lastPassCalc == DateTime.MinValue ||
+                    (utc - lastPassCalc).TotalSeconds >= 20 ||
+                    !sel.NextAos.HasValue)
+                {
+                    sel.ComputeNextPass(latH, lonH, utc, minElDeg: 0.0);
+                    lastPassCalc = utc;
+                }
+            }
+            if ((utc - lastPassListCalc).TotalSeconds >= 30 || upcomingPasses.Count == 0)
+                UpdateUpcomingPasses();
+        }
+
+        // =====================================================================
+        //  Maus
+        // =====================================================================
+        private void Form1_MouseMove(object sender, MouseEventArgs e)
+        {
+            mousePos = e.Location;
+            hoveredSat = FindSatelliteAt(mousePos);
+            this.Cursor = (hoveredSat != null) ? Cursors.Hand : Cursors.Default;
+            this.Invalidate();
+        }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (!radioPanelExpanded) return;
+
+            // ----- RX -----
+            if (rxFreqRect.Contains(e.Location) && rxController != null)
+            {
+                _manualFrequencyChange = true;
+                try
+                {
+                    if (e.Delta > 0)
+                        rxController.StepUp10Hz();
+                    else
+                        rxController.StepDown10Hz();
+
+                    if (rxController.CurrentHz > 0)
+                        displayRxMHz = rxController.CurrentHz / 1e6;
+
+                    if (syncVfos)
+                        ApplySyncFromRxToTx();
+                }
+                finally
+                {
+                    _manualFrequencyChange = false;
+                }
+
+                Invalidate();
+                return;
+            }
+
+            // ----- TX -----
+            if (txFreqRect.Contains(e.Location) && radio != null)
+            {
+                _manualFrequencyChange = true;
+                try
+                {
+                    _ignoreRadioInfoUntil = DateTime.UtcNow.AddSeconds(2);
+
+                    if (e.Delta > 0)
+                        radio.StepUp10Hz();
+                    else
+                        radio.StepDown10Hz();
+
+                    if (radio.CurrentHz > 0)
+                        displayTxMHz = radio.CurrentHz / 1e6;
+
+                    if (syncVfos)
+                        ApplySyncFromTxToRx();
+                }
+                finally
+                {
+                    _manualFrequencyChange = false;
+                }
+
+                Invalidate();
+                return;
+            }
+        }
+
+        private void Form1_MouseClick(object sender, MouseEventArgs e)
+        {
+            // Einstellungen
+            if (gearBtnRect.Contains(e.Location))
+            {
+                ShowSettingsDialog();
+                return;
+            }
+
+            // Radio-Panel auf/zu
+            if (radioToggleRect.Contains(e.Location))
+            {
+                radioPanelExpanded = !radioPanelExpanded;
+                Invalidate();
+                return;
+            }
+
+            // Radio-Panel Inhalt
+            if (radioPanelExpanded)
+            {
+                if (radio != null)
+                {
+                    if (btnTransponderRect.Contains(e.Location))
+                    {
+                        // Linksklick = Uplink (TX), Rechtsklick = Downlink (RX)
+                        bool setUplink = (e.Button == MouseButtons.Left);
+                        ApplyTransponderFrequencies(setUplink);
+                        return;
+                    }
+
+                    // die anderen Buttons nur bei Linksklick
+                    if (e.Button == MouseButtons.Left)
+                    {
+                        if (btnTxUpRect.Contains(e.Location))
+                        {
+                            _manualFrequencyChange = true;
+                            try
+                            {
+                                radio.StepUp10Hz();
+                                if (syncVfos) ApplySyncFromTxToRx();
+                                Invalidate();
+                                return;
+                            }
+                            finally
+                            {
+                                _manualFrequencyChange = false;
+                            }
+                        }
+
+                        if (btnTxDownRect.Contains(e.Location))
+                        {
+                            _manualFrequencyChange = true;
+                            try
+                            {
+                                radio.StepDown10Hz();
+                                if (syncVfos) ApplySyncFromTxToRx();
+                                Invalidate();
+                                return;
+                            }
+                            finally
+                            {
+                                _manualFrequencyChange = false;
+                            }
+                        }
+                        if (btnBandRect.Contains(e.Location))
+                        {
+                            string msg = radio.ToggleBand2m70cm();
+                            this.Text = $"DX Sat Tracker – {myCall}  |  {msg}";
+                            Invalidate();
+                            return;
+                        }
+                        if (dopplerBtnRect.Contains(e.Location))
+                        {
+                            dopplerMenu.Show(this, e.Location);
+                            return;
+                        }
+                        if (btnSyncRect.Contains(e.Location) && e.Button == MouseButtons.Left)
+                        {
+                            syncVfos = !syncVfos;
+
+                            if (syncVfos)
+                            {
+                                // Beim Einschalten einmal TX an RX anpassen
+                                ApplySyncFromRxToTx();
+                                this.Text = $"DX Sat Tracker – {myCall}  |  SYNC ON (TX↔RX gekoppelt)";
+                            }
+                            else
+                            {
+                                this.Text = $"DX Sat Tracker – {myCall}  |  SYNC OFF";
+                            }
+
+                            Invalidate();
+                            return;
+                        }
+                    }
+                }
+
+                bool canDoppler = satManager.Selected != null;
+
+                if (dopplerMenu != null && !dopplerBtnRect.IsEmpty && dopplerBtnRect.Contains(e.Location))
+                {
+                    dopplerMenu.Show(this, e.Location);
+                    return;
+                }
+
+
+
+
+                if (txModeRect.Contains(e.Location))
+                {
+                    ShowModeMenu(txModeRect.Location, isTx: true);
+                    return;
+                }
+
+                if (rxModeRect.Contains(e.Location))
+                {
+                    ShowModeMenu(rxModeRect.Location, isTx: false);
+                    return;
+                }
+            }
+
+            // Pass-Liste auf/zu
+            if (passListToggleRect.Contains(e.Location))
+            {
+                passListExpanded = !passListExpanded;
+                if (passListExpanded)
+                    UpdateUpcomingPasses();
+                Invalidate();
+                return;
+            }
+
+            // Pass-Zeile
+            if (passListExpanded && passListPanelRect.Contains(e.Location) && e.Button == MouseButtons.Left)
+            {
+                foreach (var p in upcomingPasses)
+                {
+                    if (p.RowRect.Contains(e.Location))
+                    {
+                        satManager.Selected = p.Sat;
+                        lastPassCalc = DateTime.MinValue;
+                        if (displayedSats != null && !displayedSats.Contains(p.Sat)
+                            && displayedSats.Count < MaxDisplayedSats)
+                            displayedSats.Add(p.Sat);
+                        autoTrack = true;
+                        if (p.Sat.Visible)
+                            StartRotor(p.Sat.Az);
+                        else
+                            StartRotor(p.AosAz);
+                        Invalidate();
+                        return;
+                    }
+                }
+            }
+
+            // Elevation
+            if (elevPort != null)
+            {
+                if (upRect.Contains(e.Location))
+                {
+                    StartElevator(actualElevation + 5);
+                    return;
+                }
+                if (downRect.Contains(e.Location))
+                {
+                    StartElevator(actualElevation - 5);
+                    return;
+                }
+            }
+
+            // Satellit per Marker/Name
+            if (e.Button == MouseButtons.Left && hoveredSat != null)
+            {
+                satManager.Selected = hoveredSat;
+                Invalidate();
+                return;
+            }
+
+            // Rechtsklick Sat-Info
+            if (e.Button == MouseButtons.Right && satInfoRect.Contains(e.Location))
+            {
+                ShowSatelliteSelectMenu(e.Location);
+                return;
+            }
+
+            // Rechtsklick Kontextmenü
+            if (e.Button == MouseButtons.Right)
+            {
+                var menu = new ContextMenuStrip();
+                if (satManager.Selected != null && satManager.Selected.Visible)
+                {
+                    menu.Items.Add(
+                        $"Rotor → {satManager.Selected.Name} ({satManager.Selected.Az:0}°)",
+                        null,
+                        (s, ev) => StartRotor(satManager.Selected.Az));
+
+                    if (elevPort != null)
+                    {
+                        menu.Items.Add(
+                            $"Elevation → {satManager.Selected.Name} ({satManager.Selected.El:0}°)",
+                            null,
+                            (s, ev) => StartElevator(satManager.Selected.El));
+                    }
+
+                    if (radio != null && satManager.Selected.DownlinkMHz > 0)
+                    {
+                        menu.Items.Add(
+                            $"TX → DN {satManager.Selected.DownlinkMHz:0.000} MHz",
+                            null,
+                            (s, ev) =>
+                            {
+                                radio.SetFrequencyMHz(satManager.Selected.DownlinkMHz);
+                                Invalidate();
+                            });
+                    }
+                }
+
+                menu.Items.Add(
+                    autoTrack ? "Auto-Track AUS" : "Auto-Track EIN",
+                    null,
+                    (s, ev) =>
+                    {
+                        autoTrack = !autoTrack;
+                        if (!autoTrack)
+                            dopplerMode = DopplerMode.Off;
+                        Invalidate();
+                    });
+
+                menu.Items.Add(
+                    "TLE jetzt aktualisieren",
+                    null,
+                    async (s, ev) => await EnsureTlesAsync(true));
+
+                menu.Show(this, e.Location);
+            }
+        }
+        // ================================================================
+        // Doppler: tatsächliche VFO-Frequenz <-> nominale Transponderfrequenz
+        // ================================================================
+
+        private double ActualRxToNominalRx(double actualRxMHz)
+        {
+            return actualRxMHz - dopplerRxHz / 1e6;
+        }
+
+        private double NominalRxToActualRx(double nominalRxMHz)
+        {
+            return nominalRxMHz + dopplerRxHz / 1e6;
+        }
+
+        private double ActualTxToNominalTx(double actualTxMHz)
+        {
+            return actualTxMHz + dopplerTxHz / 1e6;
+        }
+
+        private double NominalTxToActualTx(double nominalTxMHz)
+        {
+            return nominalTxMHz - dopplerTxHz / 1e6;
+        }
+
+        private void ApplySyncFromRxToTx()
+        {
+            if (_syncUpdating || radio == null)
+                return;
+
+            if (!syncVfos)
+                return;
+
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid)
+                return;
+
+            double actualRxMHz =
+                (rxController != null && rxController.CurrentHz > 100000)
+                ? rxController.CurrentHz / 1e6
+                : displayRxMHz;
+
+            if (actualRxMHz < 0.1)
+                return;
+
+            // --------------------------------------------------
+            // Bei Doppler = Off: Frequenzen direkt verwenden
+            // Bei Doppler = An: zuerst Doppler entfernen
+            // --------------------------------------------------
+            double nominalRxMHz;
+            if (dopplerMode == DopplerMode.Off)
+                nominalRxMHz = actualRxMHz;
+            else
+                nominalRxMHz = ActualRxToNominalRx(actualRxMHz);
+
+            if (!TryCalcPairedTx(sat, nominalRxMHz, out double nominalTxMHz))
+                return;
+
+            manualRxMHz = nominalRxMHz;
+            manualTxMHz = nominalTxMHz;
+
+            double actualTxMHz;
+            if (dopplerMode == DopplerMode.Off)
+                actualTxMHz = nominalTxMHz;
+            else
+                actualTxMHz = NominalTxToActualTx(nominalTxMHz);
+
+            Debug.WriteLine(
+                $"[SYNC RX→TX] Doppler={dopplerMode} " +
+                $"RX actual={actualRxMHz:F6} nominal={nominalRxMHz:F6} " +
+                $"TX nominal={nominalTxMHz:F6} actual={actualTxMHz:F6}");
+
+            _syncUpdating = true;
+            try
+            {
+                _ignoreRadioInfoUntil = DateTime.UtcNow.AddSeconds(1.5);
+                radio.SetFrequencyMHz(actualTxMHz);
+                displayTxMHz = actualTxMHz;
+            }
+            finally
+            {
+                _syncUpdating = false;
+            }
+        }
+        /// <summary>RX aus aktueller TX-Frequenz berechnen und setzen.</summary>
+        /// <summary>
+        /// RX aus der aktuellen TX-Frequenz berechnen und setzen.
+        /// Bei aktiviertem Doppler wird zuerst die TX-Dopplerkorrektur entfernt.
+        /// </summary>
+        private void ApplySyncFromTxToRx()
+        {
+            if (_syncUpdating || rxController == null)
+                return;
+
+            if (!syncVfos)
+                return;
+
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid)
+                return;
+
+            double actualTxMHz = 0;
+            if (radio != null && radio.CurrentHz > 100000)
+                actualTxMHz = radio.CurrentHz / 1e6;
+            else if (displayTxMHz > 0.05)
+                actualTxMHz = displayTxMHz;
+
+            if (actualTxMHz < 0.1)
+                return;
+
+            // --------------------------------------------------
+            // Bei Doppler = Off: Frequenzen direkt verwenden
+            // Bei Doppler = An: zuerst Doppler entfernen
+            // --------------------------------------------------
+            double nominalTxMHz;
+            if (dopplerMode == DopplerMode.Off)
+                nominalTxMHz = actualTxMHz;
+            else
+                nominalTxMHz = ActualTxToNominalTx(actualTxMHz);
+
+            if (!TryCalcPairedRx(sat, nominalTxMHz, out double nominalRxMHz))
+                return;
+
+            manualTxMHz = nominalTxMHz;
+            manualRxMHz = nominalRxMHz;
+
+            double actualRxMHz;
+            if (dopplerMode == DopplerMode.Off)
+                actualRxMHz = nominalRxMHz;
+            else
+                actualRxMHz = NominalRxToActualRx(nominalRxMHz);
+
+            Debug.WriteLine(
+                $"[SYNC TX→RX] Doppler={dopplerMode} " +
+                $"TX actual={actualTxMHz:F6} nominal={nominalTxMHz:F6} " +
+                $"RX nominal={nominalRxMHz:F6} actual={actualRxMHz:F6}");
+
+            _syncUpdating = true;
+            try
+            {
+                _ignoreRadioInfoUntil = DateTime.UtcNow.AddSeconds(1.5);
+                rxController.SetFrequencyHz(actualRxMHz * 1e6);
+                displayRxMHz = actualRxMHz;
+            }
+            finally
+            {
+                _syncUpdating = false;
+            }
+        }
+
+        private bool TryCalcPairedTx(AmateurSatellite sat, double rxMHz, out double txMHz)
+        {
+            txMHz = 0;
+            GetTransponderPassband(sat, out double upLo, out double upHi,
+                                   out double dnLo, out double dnHi, out bool inverting);
+            if (upLo <= 0 || dnLo <= 0) return false;
+
+            if (inverting)
+                txMHz = (upLo + dnHi) - rxMHz;
+            else
+            {
+                double dnW = Math.Max(dnHi - dnLo, 0.001);
+                double fraction = (rxMHz - dnLo) / dnW;
+                txMHz = upLo + fraction * (upHi - upLo);
+            }
+
+            // Doppler später: txMHz += GetTxDopplerHz(sat, txMHz) / 1e6;
+
+            txFreqOutOfPassband = (txMHz < upLo - 0.0005 || txMHz > upHi + 0.0005);
+            return txMHz > 0.1;
+        }
+
+        private bool TryCalcPairedRx(AmateurSatellite sat, double txMHz, out double rxMHz)
+        {
+            rxMHz = 0;
+            GetTransponderPassband(sat, out double upLo, out double upHi,
+                                   out double dnLo, out double dnHi, out bool inverting);
+
+
+            System.Diagnostics.Debug.WriteLine(
+        $"[SYNC] Inv={inverting} UP {upLo:F6}-{upHi:F6} DN {dnLo:F6}-{dnHi:F6}");
+
+
+            if (upLo <= 0 || dnLo <= 0) return false;
+
+            if (inverting)
+                rxMHz = (upLo + dnHi) - txMHz;
+            else
+            {
+                double upW = Math.Max(upHi - upLo, 0.001);
+                double fraction = (txMHz - upLo) / upW;
+                rxMHz = dnLo + fraction * (dnHi - dnLo);
+            }
+
+            return rxMHz > 0.1;
+        }
+        private void SyncTxFromRx() => ApplySyncFromRxToTx();
+
+        
+        private void GetTransponderPassband(
+    AmateurSatellite sat,
+    out double upLo, out double upHi,
+    out double dnLo, out double dnHi,
+    out bool inverting)
+        {
+            
+            upLo = upHi = dnLo = dnHi = 0;
+            inverting = sat.Invert;
+
+            double up = sat.UplinkMHz;
+            double dn = sat.DownlinkMHz;
+            double upBw = sat.UplinkBandwidthMHz;
+            double dnBw = sat.DownlinkBandwidthMHz;
+
+            switch (sat.ActiveTransponder)
+            {
+                case 2:
+                    up = sat.SecondUplinkMHz;
+                    dn = sat.SecondDownlinkMHz;
+                    if (sat.SecondUplinkBandwidthMHz > 0) upBw = sat.SecondUplinkBandwidthMHz;
+                    if (sat.SecondDownlinkBandwidthMHz > 0) dnBw = sat.SecondDownlinkBandwidthMHz;
+                    // inverting = sat.SecondInvert;  // falls Feld existiert
+                    break;
+                case 3:
+                    // Bake → kein Passband
+                    return;
+            }
+
+            // Bandbreite: INI-Wert oder Fallback ±25 kHz
+            if (upBw <= 0) upBw = 0.050;
+            if (dnBw <= 0) dnBw = 0.050;
+
+            // UPLINK/DOWNLINK in der INI = unteres Ende des Passbands (wie bei AO-7)
+            // AO-7: UPLINK=145.850, UPLINKBANDWIDTH=0.050 → 145.850 … 145.900
+            if (up > 0)
+            {
+                upLo = up;
+                upHi = up + upBw;
+            }
+            if (dn > 0)
+            {
+                dnLo = dn;
+                dnHi = dn + dnBw;
+            }
+
+            // Spezialfall invertierender TP (z.B. AO-7 Mode B):
+            // Manche INIs tragen die „obere“ DN-Frequenz ein und die Bandbreite läuft nach unten.
+            // Wenn du das in der INI anders pflegst, hier anpassen.
+        }
+        /// <summary>
+        /// TX-Doppler in Hz. Positiv = empfangene Frequenz höher als nominal.
+        /// </summary>
+        private double GetTxDopplerHz(AmateurSatellite sat, double txMHz)
+        {
+            if (sat == null || txMHz <= 0) return 0;
+            return sat.GetDopplerShiftHz(txMHz * 1e6);
+        }
+        private void ApplyDopplerAndSend(bool force = false)
+        {
+            if (dopplerMode == DopplerMode.Off) return;
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid) return;
+
+            if (sat != _dopplerTrackedSat)
+            {
+                _dopplerTrackedSat = sat;
+                _dopplerRxReferenceHz = 0;
+                _dopplerTxReferenceHz = 0;
+                _fdtFirstRun = dopplerMode == DopplerMode.Fdt;
+
+                if (dopplerMode == DopplerMode.RxOnly)
+                    CaptureDopplerRxReference();
+                else if (dopplerMode == DopplerMode.TxOnly)
+                    CaptureDopplerTxReference();
+                else if (dopplerMode == DopplerMode.Fdt)
+                    CaptureFdtReferences();
+            }
+
+            if (!sat.Visible && !forceTestRadio && !force) return;
+
+            try
+            {
+                _updatingFromDoppler = true;
+
+                switch (dopplerMode)
+                {
+                    case DopplerMode.RxOnly: ApplyRxOnlyDoppler(); break;
+                    case DopplerMode.TxOnly: ApplyTxOnlyDoppler(); break;
+                    case DopplerMode.Fdt: ApplyFullDopplerTracking(); break;
+                }
+            }
+            finally
+            {
+                _updatingFromDoppler = false;
+            }
+
+            UpdateDopplerDisplay();
+            lastDopplerUpdate = DateTime.UtcNow;
+        }
+        private void ApplyRxOnlyDoppler()
+        {
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid) return;
+            if (rxController == null) return;
+
+            double refHz = GetDopplerRxReferenceHz(sat);
+            if (refHz <= 0) return;
+
+            double targetRxHz = refHz + sat.GetDopplerShiftHz(refHz);
+            rxController.SetFrequencyHz(targetRxHz);
+            displayRxMHz = targetRxHz / 1e6;
+            dopplerRxHz = sat.GetDopplerShiftHz(refHz);
+        }
+
+        private void ApplyTxFromRxWithDoppler()
+        {
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid) return;
+
+            sat.GetActiveFrequenciesMHz(out double uplinkMHz, out double downlinkMHz);
+            double uplinkHz = uplinkMHz * 1e6;
+            double downlinkHz = downlinkMHz * 1e6;
+            double offset = (rxController.CurrentHz - downlinkHz);
+
+            double targetTxHz = sat.Invert
+                ? uplinkHz - offset
+                : uplinkHz + offset;
+
+            targetTxHz += dopplerTxHz;
+
+            if (radio != null)
+            {
+                radio.SetFrequencyHz(targetTxHz);
+                displayTxMHz = targetTxHz / 1e6;
+            }
+        }
+        private void ApplyTxOnlyDoppler()
+        {
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid) return;
+            if (radio == null) return;
+
+            double refHz = GetDopplerTxReferenceHz(sat);
+            if (refHz <= 0) return;
+
+            double targetTxHz = refHz - sat.GetDopplerShiftHz(refHz);
+            radio.SetFrequencyHz(targetTxHz);
+            displayTxMHz = targetTxHz / 1e6;
+            dopplerTxHz = sat.GetDopplerShiftHz(refHz);
+        }
+
+        private void ApplyFullDopplerTracking()
+        {
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid) return;
+
+            if (_dopplerRxReferenceHz <= 0 || _dopplerTxReferenceHz <= 0)
+                CaptureFdtReferences();
+
+            // RX: Empfänger auf die gewünschte Passband-Position + Doppler
+            if (rxController != null)
+            {
+                double refRxHz = GetDopplerRxReferenceHz(sat);
+                if (refRxHz > 0)
+                {
+                    double shift = sat.GetDopplerShiftHz(refRxHz);
+                    double targetRxHz = refRxHz + shift;
+                    rxController.SetFrequencyHz(targetRxHz);
+                    displayRxMHz = targetRxHz / 1e6;
+                    dopplerRxHz = shift;
+                }
+            }
+
+            // TX: Sendefrequenz so korrigieren, dass das Signal an der gekoppelten UP-Position erscheint
+            if (radio != null)
+            {
+                double refTxHz = GetDopplerTxReferenceHz(sat);
+                if (refTxHz > 0)
+                {
+                    double shift = sat.GetDopplerShiftHz(refTxHz);
+                    double targetTxHz = refTxHz - shift;
+                    radio.SetFrequencyHz(targetTxHz);
+                    displayTxMHz = targetTxHz / 1e6;
+                    dopplerTxHz = shift;
+                }
+            }
+
+            _fdtFirstRun = false;
+        }
+
+
+
+
+        //private void ApplyFullDopplerTracking()
+        //{
+        //    var sat = satManager.Selected;
+        //    if (sat == null || !sat.IsValid) return;
+
+        //    try
+        //    {
+        //        _updatingFromDoppler = true;
+
+        //        if (radio != null && sat.UplinkMHz > 0)
+        //        {
+        //            double targetTxHz = GetDopplerCorrectedTxHz(sat);
+        //            radio.SetFrequencyHz(targetTxHz);
+        //            displayTxMHz = targetTxHz / 1e6;
+        //        }
+
+        //        if (rxController != null && sat.DownlinkMHz > 0)
+        //        {
+        //            double targetRxHz = GetDopplerCorrectedRxHz(sat);
+        //            rxController.SetFrequencyHz(targetRxHz);
+        //            displayRxMHz = targetRxHz / 1e6;
+        //        }
+        //    }
+        //    finally
+        //    {
+        //        _updatingFromDoppler = false;
+        //    }
+        //}
+
+
+
+        // =====================================================================
+        //  Radio-Hilfsmethoden (Klassenebene!)
+        // =====================================================================
+
+
+
+        // kleine Hilfsfunktion in Form1 (oder public in Controller)
+        private double? ParseFromRaw(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            // gleiche Logik wie ParseFrequencyKHz
+            int gt = raw.LastIndexOf('>');
+            if (gt < 0 || gt >= raw.Length - 1) return null;
+            string num = raw.Substring(gt + 1).Trim();
+
+            var sb = new System.Text.StringBuilder();
+            foreach (char c in num)
+                if (char.IsDigit(c) || c == '.' || c == ',') sb.Append(c);
+            num = sb.ToString();
+            if (num.Length == 0) return null;
+
+            bool hasComma = num.Contains(",");
+            bool hasDot = num.Contains(".");
+            if (hasComma && hasDot)
+            {
+                if (num.LastIndexOf('.') > num.LastIndexOf(','))
+                    num = num.Replace(",", "");
+                else
+                    num = num.Replace(".", "").Replace(",", ".");
+            }
+            else if (hasComma && !hasDot)
+                num = num.Replace(",", ".");
+
+            double kHz;
+            if (!double.TryParse(num, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out kHz))
+                return null;
+            return kHz / 1000.0;
+        }
+
+        private void ShowModeMenu(Point screenLocal, bool isTx)
+        {
+            var modes = new[] { "USB", "LSB", "CW", "CW-R", "FM", "AM", "DATA-U", "DATA-L", "RTTY" };
+            var menu = new ContextMenuStrip();
+
+            foreach (var m in modes)
+            {
+                string captured = m;
+                var item = new ToolStripMenuItem(captured)
+                {
+                    Checked = isTx ? (captured == txMode) : (captured == rxMode)
+                };
+
+                item.Click += (s, ev) =>
+                {
+                    _ignoreRadioInfoUntil = DateTime.UtcNow.AddSeconds(3);
+
+                    if (isTx)
+                    {
+                        txMode = captured;
+                        radio?.SetMode(captured);
+                    }
+                    else
+                    {
+                        rxMode = captured;
+                        if (rxController != null)
+                            rxController.SetMode(captured);
+                        else if (rxUseSameAsTx)
+                            radio?.SetMode(captured);
+                    }
+
+                    Invalidate();
+                };
+
+                menu.Items.Add(item);
+            }
+
+            menu.Show(this, screenLocal);
+        }
+
+        private void SyncFreqFromSatellite()
+        {
+            var sat = satManager.Selected;
+            if (sat == null) return;
+
+            double up = 0, dn = 0;
+            string mode = sat.Mode ?? "USB";
+
+            switch (sat.ActiveTransponder)
+            {
+                case 2:
+                    up = sat.SecondUplinkMHz;
+                    dn = sat.SecondDownlinkMHz;
+                    break;
+                case 3:
+                    dn = sat.BeaconMHz;
+                    if (!string.IsNullOrWhiteSpace(sat.BeaconMode))
+                        mode = sat.BeaconMode;
+                    break;
+                default:
+                    up = sat.UplinkMHz;
+                    dn = sat.DownlinkMHz;
+                    break;
+            }
+
+            if (up > 0) { manualTxMHz = up; displayTxMHz = up; }
+            if (dn > 0) { manualRxMHz = dn; displayRxMHz = dn; }
+
+            string m = (mode ?? "").ToUpperInvariant();
+            if (m.Contains("FM")) { txMode = "FM"; rxMode = "FM"; }
+            else if (m.Contains("LSB")) { txMode = "LSB"; rxMode = "USB"; }
+            else if (m.Contains("CW")) { txMode = "CW"; rxMode = "CW"; }
+            else { txMode = "USB"; rxMode = "USB"; }
+        }
+
+        private void SendTxRxToCommander()
+        {
+            if (_tcp == null || !_tcp.IsConnected) return;
+
+            try
+            {
+                // Wenn für TX gesteuert wird (FT-100)
+                if (displayTxMHz > 0.1)
+                {
+                    // Frequenz senden
+                    _tcp.SetFrequencyHz(displayTxMHz * 1e6, txMode);
+
+                    // Mode explizit hinterher schicken
+                    string modeToSend = txMode; //NormalizeModeForCommander(txMode);
+                    _tcp.SetMode(modeToSend);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Fehler in SendTxRxToCommander: {ex.Message}");
+            }
+        }
+        private void SendOnlyRxToCommander()
+        {
+            if (_updatingFromRadio || _tcp == null) return;
+            try
+            {
+                // Split nur setzen, wenn du es wirklich willst – sonst weglassen
+                // _tcp.SetSplit(true);
+                if (displayRxMHz > 0.1)
+                    _tcp.SetFrequencyHz(displayRxMHz * 1e6, rxMode);
+            }
+            catch { }
+        }
+
+        private void SendOnlyTxToCommander()
+        {
+            if (_updatingFromRadio || _tcp == null) return;
+            try
+            {
+                // _tcp.SetSplit(true);
+                if (displayTxMHz > 0.1)
+                    _tcp.SetTxFrequencyHz(displayTxMHz * 1e6);
+            }
+            catch { }
+        }
+
+
+
+
+        private void Form1_MouseDoubleClick(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && satManager.Selected != null && satManager.Selected.Visible)
+                StartRotor(satManager.Selected.Az);
+
+            // NEU: Doppelklick auf TP-Button → Bake
+            if (e.Button == MouseButtons.Left && btnTransponderRect.Contains(e.Location))
+            {
+                ApplyBeaconFrequency();
+                return;
+            }
+        }
+
+        private AmateurSatellite FindSatelliteAt(Point mouse)
+        {
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+
+            AmateurSatellite best = null;
+            // kleiner Abstand = näher am Klick → bevorzugt
+            double bestDist = double.MaxValue;
+
+            foreach (var sat in GetSatsToDraw())
+            {
+                if (!sat.IsValid) continue;
+
+                Point p = LatLonToPixel(sat.Lat, sat.Lon, w, h);
+
+                // 1) Marker-Hitbox (etwas großzügiger als der gezeichnete Punkt)
+                var markerHit = new Rectangle(p.X - 10, p.Y - 10, 20, 20);
+                if (markerHit.Contains(mouse))
+                {
+                    double d = Distance(mouse, p);
+                    // Selected leicht bevorzugen, falls zwei Marker übereinander
+                    if (sat == satManager.Selected) d -= 1.0;
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        best = sat;
+                    }
+                    continue;
+                }
+
+                // 2) Name-Hitbox (rechts neben dem Marker)
+                string label = sat.Name;
+                if (sat.Visible) label += $" {sat.El:0}°";
+
+                // ungefähre Textbreite (Consolas ~6–7 px pro Zeichen bei Größe 8/9)
+                int fontSize = (sat == satManager.Selected) ? 9 : 8;
+                int textW = (int)(label.Length * fontSize * 0.65) + 4;
+                int textH = fontSize + 6;
+                var nameHit = new Rectangle(p.X + 6, p.Y - 10, textW, textH);
+
+                if (nameHit.Contains(mouse))
+                {
+                    double d = Distance(mouse, p) + 5; // Name etwas hinter Marker
+                    if (sat == satManager.Selected) d -= 1.0;
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        best = sat;
+                    }
+                }
+            }
+
+            return best;
+        }
+
+        private static double Distance(Point a, Point b)
+        {
+            int dx = a.X - b.X;
+            int dy = a.Y - b.Y;
+            return Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        
+   
+        // =====================================================================
+        //  Satelliten-Auswahl-Menü (mit Schnellauswahl am Anfang)
+        // =====================================================================
+
+        private void ShowSatelliteSelectMenu(Point location)
+        {
+            satSelectMenu = new ContextMenuStrip();
+
+            // ===== 1. Schnellauswahl (ohne Häkchen) =====
+            var headerQuick = new ToolStripMenuItem("Schnellauswahl")
+            {
+                Enabled = false,
+                Font = new Font("Segoe UI", 8, FontStyle.Bold)
+            };
+            satSelectMenu.Items.Add(headerQuick);
+
+            // 1. Auswahl löschen
+            var clearItem = new ToolStripMenuItem("Auswahl löschen");
+            clearItem.Click += (s, e) =>
+            {
+                displayedSats.Clear();
+                satManager.Selected = null;
+                Invalidate();
+            };
+            satSelectMenu.Items.Add(clearItem);
+
+            // 2. Linear Sats (bis 10)
+            var linearItem = new ToolStripMenuItem("Linear Sats (bis 10)");
+            linearItem.Click += (s, e) => ApplyCategorySelection(GetLinearSats());
+            satSelectMenu.Items.Add(linearItem);
+
+            // 3. FM Sats (bis 10)
+            var fmItem = new ToolStripMenuItem("FM Sats (bis 10)");
+            fmItem.Click += (s, e) => ApplyCategorySelection(GetFmSats());
+            satSelectMenu.Items.Add(fmItem);
+
+            // 4. APRS / Digi Sats (bis 10)
+            var digiItem = new ToolStripMenuItem("APRS/Digi Sats (bis 10)");
+            digiItem.Click += (s, e) => ApplyCategorySelection(GetDigiSats());
+            satSelectMenu.Items.Add(digiItem);
+
+            satSelectMenu.Items.Add(new ToolStripSeparator());
+
+            // ===== 2. Auf der Karte (max. 10) – mit Häkchen =====
+            var header1 = new ToolStripMenuItem("Auf der Karte (max. 10)")
+            {
+                Enabled = false,
+                Font = new Font("Segoe UI", 8, FontStyle.Bold)
+            };
+            satSelectMenu.Items.Add(header1);
+
+            foreach (var sat in satManager.Satellites.OrderBy(s => s.Name))
+            {
+                bool onMap = displayedSats != null && displayedSats.Contains(sat);
+                bool isSel = sat == satManager.Selected;
+
+                string text = sat.Name;
+                if (isSel) text += "  ●";
+                if (sat.Visible) text += $"  El {sat.El:0}°";
+
+                var item = new ToolStripMenuItem(text)
+                {
+                    Checked = onMap,
+                    CheckOnClick = false
+                };
+
+                var captured = sat;
+                item.Click += (s, e) =>
+                {
+                    if (displayedSats == null)
+                        displayedSats = new List<AmateurSatellite>();
+
+                    if (displayedSats.Contains(captured))
+                    {
+                        displayedSats.Remove(captured);
+                        if (satManager.Selected == captured)
+                            satManager.Selected = displayedSats.FirstOrDefault();
+                    }
+                    else
+                    {
+                        if (displayedSats.Count >= MaxDisplayedSats)
+                        {
+                            MessageBox.Show($"Maximal {MaxDisplayedSats} Satelliten auf der Karte.",
+                                "Hinweis", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            return;
+                        }
+                        displayedSats.Add(captured);
+                        captured.ComputeGroundTrack(DateTime.UtcNow);
+                    }
+                    Invalidate();
+                };
+
+                satSelectMenu.Items.Add(item);
+            }
+
+            satSelectMenu.Items.Add(new ToolStripSeparator());
+
+            // ===== 3. Im Info-Fenster anzeigen =====
+            var header2 = new ToolStripMenuItem("Im Info-Fenster anzeigen")
+            {
+                Enabled = false,
+                Font = new Font("Segoe UI", 8, FontStyle.Bold)
+            };
+            satSelectMenu.Items.Add(header2);
+
+            var mapSats = (displayedSats != null && displayedSats.Count > 0)
+                ? displayedSats
+                : satManager.Satellites.Take(MaxDisplayedSats).ToList();
+
+            foreach (var sat in mapSats.OrderBy(s => s.Name))
+            {
+                bool isSel = sat == satManager.Selected;
+                var item = new ToolStripMenuItem(sat.Name)
+                {
+                    Checked = isSel,
+                    CheckOnClick = false
+                };
+
+                var captured = sat;
+                item.Click += (s, e) =>
+                {
+                    satManager.Selected = captured;
+                    lastPassCalc = DateTime.MinValue;
+                    if (displayedSats != null && !displayedSats.Contains(captured)
+                        && displayedSats.Count < MaxDisplayedSats)
+                    {
+                        displayedSats.Add(captured);
+                    }
+                    Invalidate();
+                };
+                satSelectMenu.Items.Add(item);
+            }
+
+            satSelectMenu.Show(this, location);
+        }
+
+        // =====================================================================
+        //  Hilfsmethoden für die Schnellauswahl
+        // =====================================================================
+
+        /// <summary>
+        /// Setzt die aktuelle Kartenauswahl auf die übergebene Liste (max. 10).
+        /// </summary>
+        private void ApplyCategorySelection(IEnumerable<AmateurSatellite> sats)
+        {
+            if (displayedSats == null)
+                displayedSats = new List<AmateurSatellite>();
+
+            displayedSats.Clear();
+
+            foreach (var sat in sats.Take(MaxDisplayedSats))
+            {
+                if (!displayedSats.Contains(sat))
+                {
+                    displayedSats.Add(sat);
+                    sat.ComputeGroundTrack(DateTime.UtcNow);
+                }
+            }
+
+            // Ersten Satelliten der neuen Auswahl aktiv machen
+            satManager.Selected = displayedSats.FirstOrDefault();
+            lastPassCalc = DateTime.MinValue;
+
+            Invalidate();
+        }
+
+        /// <summary>
+        /// Linear-Transponder-Satelliten (SSB/CW/Linear).
+        /// </summary>
+        private IEnumerable<AmateurSatellite> GetLinearSats()
+        {
+            return satManager.Satellites
+                .Where(s => IsLinearSat(s))
+                .OrderBy(s => s.Name);
+        }
+
+        /// <summary>
+        /// FM-Transponder / Papagei-Satelliten.
+        /// </summary>
+        private IEnumerable<AmateurSatellite> GetFmSats()
+        {
+            return satManager.Satellites
+                .Where(s => IsFmSat(s))
+                .OrderBy(s => s.Name);
+        }
+
+        /// <summary>
+        /// APRS / Digipeater / Packet-Radio-Satelliten.
+        /// </summary>
+        private IEnumerable<AmateurSatellite> GetDigiSats()
+        {
+            return satManager.Satellites
+                .Where(s => IsDigiSat(s))
+                .OrderBy(s => s.Name);
+        }
+
+        // ---- Klassifizierungs-Hilfsmethoden (basierend auf Mode / Name) ----
+
+        private bool IsLinearSat(AmateurSatellite s)
+        {
+            if (s == null) return false;
+
+            string mode = (s.Mode ?? "").ToUpperInvariant();
+            string name = (s.Name ?? "").ToUpperInvariant();
+
+            // Typische Linear-Bezeichnungen
+            if (mode.Contains("SSB") || mode.Contains("CW") || mode.Contains("LINEAR") ||
+                mode.Contains("USB") || mode.Contains("LSB") || mode.Contains("INVERTING"))
+                return true;
+
+            // Bekannte Linear-Sats (Fallback)
+            string[] knownLinear = {
+        "AO-7", "AO-07", "FO-29", "RS-44", "AO-73", "JO-97",
+        "TO-108", "CAS-4A", "CAS-4B", "XW-2", "QO-100", "MO-122"
+    };
+            return knownLinear.Any(k => name.Contains(k));
+        }
+
+        private bool IsFmSat(AmateurSatellite s)
+        {
+            if (s == null) return false;
+
+            string mode = (s.Mode ?? "").ToUpperInvariant();
+            string name = (s.Name ?? "").ToUpperInvariant();
+
+            // FM / Papagei
+            if (mode.Contains("FM") && !mode.Contains("APRS") && !mode.Contains("PACKET") && !mode.Contains("AFSK"))
+                return true;
+
+            // Bekannte FM-Sats (ohne reine Digis)
+            string[] knownFm = {
+        "SO-50", "AO-91", "AO-92", "ISS", "PO-101", "IO-86",
+        "CAS-3H", "LILACSAT", "AO-123", "ASRTU"
+    };
+            // TEVEL bewusst weggelassen 
+            return knownFm.Any(k => name.Contains(k));
+        }
+
+        private bool IsDigiSat(AmateurSatellite s)
+        {
+            if (s == null) return false;
+
+            string mode = (s.Mode ?? "").ToUpperInvariant();
+            string name = (s.Name ?? "").ToUpperInvariant();
+
+            if (mode.Contains("APRS") || mode.Contains("PACKET") || mode.Contains("DIGI") ||
+                mode.Contains("AFSK") || mode.Contains("AX.25") || mode.Contains("GFSK"))
+                return true;
+
+            // Bekannte Digipeater / Packet-Sats
+            string[] knownDigi = {
+        "NO-44", "PCSAT", "ISS", "IO-86", "SONATE-2", "KNACKSAT",
+        "CROCUBE", "LASARSAT", "GRBBETA", "MARINA", "FORESAIL"
+    };
+            return knownDigi.Any(k => name.Contains(k));
+        }
+
+        private void AddSatMenuItem(AmateurSatellite sat)
+        {
+            string mark = (sat == satManager.Selected) ? "● " : "   ";
+            string elInfo = sat.Visible ? $"  El {sat.El:0}°" : "";
+            var item = new ToolStripMenuItem(mark + sat.Name + elInfo);
+            item.Click += (s, e) =>
+            {
+                satManager.Selected = sat;
+                this.Invalidate();
+            };
+            if (sat == satManager.Selected)
+                item.Font = new Font(item.Font, FontStyle.Bold);
+            satSelectMenu.Items.Add(item);
+        }
+
+        // =====================================================================
+        //  Zeichnen
+        // =====================================================================
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+
+            // Kartenhintergrund
+            if (imgBackground != null)
+                g.DrawImageUnscaled(imgBackground, 0, 0);
+
+            var (latH, lonH) = LocatorToCoords(homeLocator);
+
+            // Rotor-Vektor (ca. 1000 km)
+            var rotorTarget = GetPointByDistAndHeading(latH, lonH, 1000, actualRotorHeading);
+            using (var rotorPen = new Pen(Color.OrangeRed, 3))
+            {
+                rotorPen.CustomEndCap = new AdjustableArrowCap(4, 4);
+                DrawGreatCircle(g, latH, lonH, rotorTarget.Item1, rotorTarget.Item2,
+                    Color.OrangeRed, 3, true, w, h);
+            }
+
+            // Home-Marker (QTH)
+            Point homePx = LatLonToPixel(latH, lonH, w, h);
+            g.FillEllipse(Brushes.Red, homePx.X - 5, homePx.Y - 5, 10, 10);
+            g.DrawEllipse(Pens.White, homePx.X - 5, homePx.Y - 5, 10, 10);
+
+            // Satelliten (Footprint, Track nur Selected, Namen)
+            DrawSatellites(g);
+
+            // Auto-Track: Azimut + optional Elevation
+            if (autoTrack && satManager.Selected != null && satManager.Selected.Visible)
+            {
+                double az = satManager.Selected.Az;
+                double el = satManager.Selected.El;
+
+                double diffAz = Math.Abs(actualRotorHeading - az);
+                if (diffAz > 180) diffAz = 360 - diffAz;
+                if (diffAz > 3.0)
+                    StartRotor(az);
+
+                bool hasElevHardware = elevSamePort
+                    || (elevPort != null && elevPort.IsOpen);
+                if (hasElevHardware && Math.Abs(actualElevation - el) > 2.0)
+                    StartElevator(el);
+            }
+
+            DrawRadioPanel(g);
+            DrawPassList(g);
+
+
+
+            // Rechts unten: Az/El-Panel (UTC + AZ + EL) oder klassische Uhr/Rotor-Box
+            if (showElevPanel)
+                DrawAzElPanel(g);
+            else
+                DrawDigitalClockAndRotor(g);
+
+            // Links unten: Satelliten-Info (Name, Az/El, Alt, Freq, AOS/LOS)
+            DrawSatelliteInfoBox(g);
+        }
+
+        private void StartElevator(double targetEl)
+        {
+            if (targetEl < 0) targetEl = 0;
+            if (targetEl > 90) targetEl = 90;
+
+            SerialPort port = elevSamePort ? rotorPort : elevPort;
+            if (port == null || !port.IsOpen) return;
+
+            try
+            {
+                string cmd = string.Format(cmdMoveElev, (int)Math.Round(targetEl));
+                port.Write(cmd);
+                actualElevation = targetEl;
+                Invalidate();
+            }
+            catch { }
+        }
+        private void DrawSatellites(Graphics g)
+        {
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+
+            var sats = GetSatsToDraw();
+            if (sats.Count == 0) return;
+
+            // 1) Ground-Track NUR für den im Info-Fenster gewählten Satelliten
+            var sel = satManager.Selected;
+            if (sel != null && sel.IsValid && sel.GroundTrack != null && sel.GroundTrack.Count >= 2
+                && sats.Contains(sel))
+            {
+                using (var pen = new Pen(Color.FromArgb(220, sel.MarkerColor), 2.0f))
+                {
+                    Point? last = null;
+                    foreach (var (lon, lat) in sel.GroundTrack)
+                    {
+                        Point curr = LatLonToPixel(lat, lon, w, h);
+                        if (last.HasValue && Math.Abs(curr.X - last.Value.X) < w / 2)
+                            g.DrawLine(pen, last.Value, curr);
+                        last = curr;
+                    }
+                }
+            }
+
+            // 2) Footprint + Marker + Name für alle angezeigten Sats
+            foreach (var sat in sats)
+            {
+                if (!sat.IsValid) continue;
+
+                Point p = LatLonToPixel(sat.Lat, sat.Lon, w, h);
+                bool isSelected = sat == satManager.Selected;
+
+                // Footprint für alle (Selected etwas kräftiger)
+                double rDeg = sat.FootprintRadiusDeg();
+                if (rDeg > 0.5)
+                {
+                    int rx = (int)(rDeg * w / 360.0);
+                    int ry = (int)(rDeg * h / 180.0);
+                    int fillA = isSelected ? 50 : 25;
+                    int lineA = isSelected ? 160 : 90;
+                    float lw = isSelected ? 2f : 1.2f;
+
+                    using (var brush = new SolidBrush(Color.FromArgb(fillA, sat.MarkerColor)))
+                    using (var pen = new Pen(Color.FromArgb(lineA, sat.MarkerColor), lw))
+                    {
+                        g.FillEllipse(brush, p.X - rx, p.Y - ry, rx * 2, ry * 2);
+                        g.DrawEllipse(pen, p.X - rx, p.Y - ry, rx * 2, ry * 2);
+                    }
+                }
+
+                // Marker
+                int size = isSelected ? 9 : 6;
+                g.FillRectangle(new SolidBrush(sat.MarkerColor),
+                    p.X - size / 2, p.Y - size / 2, size, size);
+                g.DrawRectangle(Pens.White, p.X - size / 2, p.Y - size / 2, size, size);
+
+                // Name IMMER neben dem Satelliten
+                using (Font f = new Font("Consolas", isSelected ? 9 : 8, FontStyle.Bold))
+                {
+                    string label = sat.Name;
+                    if (sat.Visible)
+                        label += $" {sat.El:0}°";
+
+                    // Farbe wie in der Pass-Liste
+                    Brush nameBrush = isSelected ? Brushes.White : Brushes.LightYellow;
+                    DateTime now = DateTime.UtcNow;
+
+                    if (sat.Visible)
+                    {
+                        // Pass läuft → Lime (wie Restzeit in der Liste)
+                        nameBrush = Brushes.Lime;
+                    }
+                    else if (sat.NextAos.HasValue)
+                    {
+                        TimeSpan until = sat.NextAos.Value - now;
+                        if (until.TotalMinutes < 15 && until.TotalSeconds > 0)
+                            nameBrush = Brushes.Red;          // AOS < 15 min
+                        else if (until.TotalMinutes < 60 && until.TotalSeconds > 0)
+                            nameBrush = Brushes.White;        // AOS < 60 min
+                    }
+
+                    // Schatten + Text
+                    g.DrawString(label, f, Brushes.Black, p.X + 8, p.Y - 7);
+                    g.DrawString(label, f, nameBrush, p.X + 7, p.Y - 8);
+                }
+            }
+        }
+        private void DrawPassList(Graphics g)
+        {
+            int h = ClientSize.Height;
+            int toggleW = 18;
+            int panelW = passListExpanded ? 280 : 0;
+            int top = 40;
+            int bottomMargin = 160;   // Platz für Info-Boxen unten
+            int panelH = h - top - bottomMargin;
+            if (panelH < 100) panelH = 100;
+
+            int panelX = ClientSize.Width - panelW - toggleW - 8;
+            int toggleX = ClientSize.Width - toggleW - 8;
+
+            // --- Toggle-Leiste am rechten Rand ---
+            passListToggleRect = new Rectangle(toggleX, top, toggleW, 60);
+            using (var bg = new SolidBrush(Color.FromArgb(180, 0, 0, 0)))
+                g.FillRectangle(bg, passListToggleRect);
+            g.DrawRectangle(Pens.Gray, passListToggleRect);
+
+            using (var f = new Font("Segoe UI", 10, FontStyle.Bold))
+            {
+                string arrow = passListExpanded ? "▶" : "◀";
+                g.DrawString(arrow, f, Brushes.Yellow, toggleX + 2, top + 8);
+
+                // vertikal „PASS“
+                g.TranslateTransform(toggleX + 4, top + 55);
+                g.RotateTransform(-90);
+                g.DrawString("PASS", new Font("Arial", 7, FontStyle.Bold), Brushes.LightGray, 0, 0);
+                g.ResetTransform();
+            }
+
+            if (!passListExpanded)
+                return;
+
+            // --- ausklappbares Panel ---
+            passListPanelRect = new Rectangle(panelX, top, panelW, panelH);
+            using (var bg = new SolidBrush(Color.FromArgb(200, 0, 0, 20)))
+                g.FillRectangle(bg, passListPanelRect);
+            g.DrawRectangle(new Pen(Color.FromArgb(120, 255, 255, 255)), passListPanelRect);
+
+            using (var titleF = new Font("Arial", 8, FontStyle.Bold))
+                g.DrawString("Nächste Überflüge", titleF, Brushes.Yellow, panelX + 8, top + 6);
+
+            int rowH = 28;
+            int y0 = top + 28;
+            int maxRows = Math.Min(15, (panelH - 32) / rowH);
+
+            DateTime now = DateTime.UtcNow;
+
+            using (var nameF = new Font("Consolas", 9, FontStyle.Bold))
+            using (var smallF = new Font("Consolas", 8))
+            using (var timeF = new Font("Consolas", 8, FontStyle.Bold))
+            {
+                for (int i = 0; i < upcomingPasses.Count && i < maxRows; i++)
+                {
+                    var p = upcomingPasses[i];
+                    int ry = y0 + i * rowH;
+                    var row = new Rectangle(panelX + 2, ry, panelW - 4, rowH - 2);
+                    p.RowRect = row;
+
+                    bool isSel = p.Sat == satManager.Selected;
+                    bool hover = row.Contains(mousePos);
+
+                    if (isSel || hover)
+                    {
+                        using (var hb = new SolidBrush(Color.FromArgb(isSel ? 100 : 60, 0, 120, 200)))
+                            g.FillRectangle(hb, row);
+                    }
+
+                    // Name + MaxEl / Zeiten
+                    string line1 = p.Sat.Name;
+                    string line2 = $"{p.Aos:HH:mm}→{p.Los:HH:mm}  Az{p.AosAz:000}°  ↑{p.MaxEl:0}°";
+
+                    g.DrawString(line1, nameF, isSel ? Brushes.Lime : Brushes.White, panelX + 6, ry + 1);
+                    g.DrawString(line2, smallF, Brushes.LightGray, panelX + 6, ry + 14);
+
+                    // --- Restzeit rechtsbündig ---
+                    string timeStr = null;
+                    Brush timeBrush = Brushes.White;
+
+                    bool inPass = p.Sat.Visible || (now >= p.Aos && now <= p.Los);
+
+                    if (inPass)
+                    {
+                        // Während des Passes: Restzeit bis LOS (Lime)
+                        TimeSpan left = p.Los - now;
+                        if (left.TotalSeconds < 0) left = TimeSpan.Zero;
+                        timeStr = $"{(int)left.TotalMinutes:00}:{left.Seconds:00} Min.";
+                        timeBrush = Brushes.Lime;
+                    }
+                    else
+                    {
+                        // Vor dem Pass: Zeit bis AOS
+                        TimeSpan until = p.Aos - now;
+                        if (until.TotalMinutes < 60 && until.TotalSeconds > 0)
+                        {
+                            timeStr = $"{(int)until.TotalMinutes:00}:{until.Seconds:00} Min.";
+                            timeBrush = (until.TotalMinutes < 15) ? Brushes.Red : Brushes.White;
+                        }
+                    }
+
+                    if (timeStr != null)
+                    {
+                        SizeF sz = g.MeasureString(timeStr, timeF);
+                        float tx = panelX + panelW - 8 - sz.Width;
+                        float ty = ry + (rowH - sz.Height) / 2f;
+                        g.DrawString(timeStr, timeF, timeBrush, tx, ty);
+                    }
+                }
+            }
+        }
+        private void DrawRadioPanel(Graphics g)
+        {
+            int h = ClientSize.Height;
+            int toggleW = 18;
+            int panelW = radioPanelExpanded ? 300 : 0;
+            int top = 40;
+            int bottomMargin = 180;
+            int panelH = 200;
+            if (panelH > h - top - bottomMargin)
+                panelH = Math.Max(120, h - top - bottomMargin);
+
+            // links: Toggle, daneben Panel
+            int toggleX = 8;
+            int panelX = toggleX + toggleW;
+
+            // --- Toggle-Leiste ---
+            radioToggleRect = new Rectangle(toggleX, top, toggleW, 60);
+            using (var bg = new SolidBrush(Color.FromArgb(180, 0, 0, 0)))
+                g.FillRectangle(bg, radioToggleRect);
+            g.DrawRectangle(Pens.Gray, radioToggleRect);
+
+            using (var f = new Font("Segoe UI", 10, FontStyle.Bold))
+            {
+                string arrow = radioPanelExpanded ? "◀" : "▶";
+                g.DrawString(arrow, f, Brushes.Yellow, toggleX + 2, top + 8);
+                g.TranslateTransform(toggleX + 4, top + 55);
+                g.RotateTransform(-90);
+                g.DrawString("RADIO", new Font("Arial", 7, FontStyle.Bold), Brushes.LightGray, 0, 0);
+                g.ResetTransform();
+            }
+
+            if (!radioPanelExpanded)
+            {
+                radioPanelRect = Rectangle.Empty;
+                btnTxUpRect = btnTxDownRect = btnBandRect = Rectangle.Empty;
+                dopplerRxBtnRect = dopplerTxBtnRect = Rectangle.Empty;
+                txModeRect = rxModeRect = Rectangle.Empty;
+                btnTransponderRect = Rectangle.Empty;
+                return;
+            }
+
+            // --- Panel ---
+            radioPanelRect = new Rectangle(panelX, top, panelW, panelH);
+            using (var bg = new SolidBrush(Color.FromArgb(200, 0, 0, 20)))
+                g.FillRectangle(bg, radioPanelRect);
+            g.DrawRectangle(new Pen(Color.FromArgb(120, 255, 255, 255)), radioPanelRect);
+
+            Font labelF = new Font("Arial", 7, FontStyle.Bold);
+            Font digF = new Font("Consolas", 13, FontStyle.Bold);
+            Font smallF = new Font("Consolas", 8);
+            Font btnF = new Font("Arial", 7, FontStyle.Bold);
+
+            int x = panelX + 8;
+            int y = top + 6;
+
+            g.DrawString("RADIO  (DXLab Commander)", labelF, Brushes.Yellow, x, y);
+            y += 18;
+            // ----- TX VFO -----
+            g.DrawString("TX VFO", labelF, Brushes.Orange, x, y);
+            y += 14;
+
+            string txText = (radio != null && radio.CurrentHz > 0)
+                ? $"{radio.CurrentMHz:000.000000}"
+                : "---.------";
+
+            g.DrawString(txText + " MHz", digF, Brushes.Orange, x, y);
+
+            // >>> WICHTIG: Hit-Rectangle setzen <<<
+            SizeF txSize = g.MeasureString(txText + " MHz", digF);
+            txFreqRect = new Rectangle(x, y, (int)txSize.Width + 10, (int)txSize.Height + 4);
+            y += 22;
+
+            // TX Mode-Button
+            txModeRect = new Rectangle(x, y, 70, 18);
+            DrawSmallButton(g, txModeRect, "TX " + txMode, btnF, Brushes.Orange);
+            y += 24;
+       
+            // ----- RX VFO -----
+            string rxLabel = rxController?.Name ?? "kein RX";
+            if (rxUseSameAsTx) rxLabel = "Commander (wie TX)";
+
+            g.DrawString($"RX VFO  ({rxLabel})", labelF, Brushes.LightSkyBlue, x, y);
+            y += 14;
+
+            string rxText = "---.------";
+            if (rxController != null && rxController.CurrentHz > 100000)
+                rxText = $"{rxController.CurrentHz / 1e6:000.000000}";
+            else if (displayRxMHz > 0.05)
+                rxText = $"{displayRxMHz:000.000000}";
+
+            g.DrawString(rxText + " MHz", digF, Brushes.LightSkyBlue, x, y);
+
+            SizeF rxSize = g.MeasureString(rxText + " MHz", digF);
+            rxFreqRect = new Rectangle(x, y, (int)rxSize.Width + 8, (int)rxSize.Height + 4);
+
+            y += 22;
+          
+            // RX Mode-Button
+            rxModeRect = new Rectangle(x, y, 70, 18);
+            DrawSmallButton(g, rxModeRect, "RX " + rxMode, btnF, Brushes.LightSkyBlue);
+            y += 26;
+
+            ////debug
+            //// Debug-Ausgabe: Soll-Frequenzen
+            //if (satManager.Selected != null)
+            //{
+            //    // Berechnete Sollwerte
+            //    double targetTxHz = satManager.Selected.UplinkMHz * 1e6 + dopplerTxHz;
+            //    double targetRxHz = satManager.Selected.DownlinkMHz * 1e6 + dopplerRxHz;
+
+            //    g.DrawString($"Soll TX: {targetTxHz / 1e6:000.000000} MHz", smallF, Brushes.Orange, x, y);
+            //    y += 14;
+            //    g.DrawString($"Soll RX: {targetRxHz / 1e6:000.000000} MHz", smallF, Brushes.LightSkyBlue, x, y);
+            //    y += 18;
+            //}
+
+            ////debug ende
+        
+            //TP-Button
+            btnTransponderRect = new Rectangle(x, y, 55, 20);
+            DrawSmallButton(g, btnTransponderRect, "TP->VFO", btnF, Brushes.Gold);
+
+
+            // Sync-Button direkt neben TP-Button
+            int newy = btnTransponderRect.Right + 8;
+            btnSyncRect = new Rectangle(btnTransponderRect.Right + 8, y, 90, 20);
+            Brush syncBrush = syncVfos ? Brushes.Lime : Brushes.Yellow;
+            string syncLabel = syncVfos ? "SYNC ON" : "SYNC TX↔RX";
+            DrawSmallButton(g, btnSyncRect, syncLabel, btnF, syncBrush);
+
+            // Doppler-Button direkt daneben im Panel
+            dopplerBtnRect = new Rectangle(btnSyncRect.Right + 8, btnSyncRect.Top, btnSyncRect.Width, btnSyncRect.Height);
+
+            // Hintergrund + Rahmen wie Sync-Button
+            using (var bg = new SolidBrush(Color.FromArgb(200, 0, 0, 20)))
+                g.FillRectangle(bg, dopplerBtnRect);
+            g.DrawRectangle(new Pen(Color.FromArgb(120, 255, 255, 255)), dopplerBtnRect);
+
+            // Schriftfarbe abhängig vom Modus
+            Brush dopplerBrush = Brushes.White;
+            switch (dopplerMode)
+            {
+                case DopplerMode.RxOnly:
+                case DopplerMode.TxOnly:
+                    dopplerBrush = Brushes.LightSkyBlue; // Blau
+                    break;
+                case DopplerMode.Fdt:
+                    dopplerBrush = Brushes.LimeGreen;    // Grün
+                    break;
+                case DopplerMode.Off:
+                    dopplerBrush = Brushes.White;        // Weiß
+                    break;
+            }
+
+            string dopplerText = $"Doppler: {dopplerMode}";
+            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            g.DrawString(dopplerText, btnF, dopplerBrush, dopplerBtnRect, sf);
+
+            y += 26;
+
+        
+
+            // ----- ±10 Hz / Band -----
+            int bw = 72;
+            int bh = 20;
+            int gap = 9;
+            btnTxDownRect = new Rectangle(x, y, bw, bh);
+            btnTxUpRect = new Rectangle(x + bw + gap, y, bw, bh);
+            btnBandRect = new Rectangle(x + 2 * (bw + gap), y, 90, bh);
+
+            DrawSmallButton(g, btnTxDownRect, "▼ −10 Hz", btnF, Brushes.White);
+            DrawSmallButton(g, btnTxUpRect, "▲ +10 Hz", btnF, Brushes.White);
+            DrawSmallButton(g, btnBandRect, "2m ↔ 70cm", btnF, Brushes.LightSkyBlue);
+            y += 28;
+
+            // >>> Alte Doppler-Buttons deaktivieren <<<
+            dopplerRxBtnRect = Rectangle.Empty;
+            dopplerTxBtnRect = Rectangle.Empty;
+            dopplerFdtBtnRect = Rectangle.Empty;
+
+
+            // Doppler-Werte anzeigen
+            if (satManager.Selected != null)
+            {
+                string txD = dopplerTxHz >= 0 ? $"+{dopplerTxHz:0}" : $"{dopplerTxHz:0}";
+                string rxD = dopplerRxHz >= 0 ? $"+{dopplerRxHz:0}" : $"{dopplerRxHz:0}";
+
+                g.DrawString($"Doppler TX: {txD} Hz", smallF, Brushes.Orange, x, y);
+                y += 14;
+                g.DrawString($"Doppler RX: {rxD} Hz", smallF, Brushes.LightSkyBlue, x, y);
+                y += 18;
+            }
+            else
+            {
+                g.DrawString("Doppler TX: —", smallF, Brushes.Gray, x, y);
+                y += 14;
+                g.DrawString("Doppler RX: —", smallF, Brushes.Gray, x, y);
+                y += 18;
+            }
+
+
+            
+            // Status
+            if (radio != null && !string.IsNullOrEmpty(radio.LastError))
+            {
+                string err = radio.LastError;
+                if (err.Length > 42) err = err.Substring(0, 42) + "…";
+                g.DrawString(err, smallF, Brushes.Gray, x, top + panelH - 16);
+            }
+        }
+
+        private void DrawSmallButton(Graphics g, Rectangle r, string text, Font f, Brush textBrush)
+        {
+            bool hover = r.Contains(mousePos);
+            using (var b = new SolidBrush(Color.FromArgb(hover ? 120 : 70, 40, 40, 80)))
+                g.FillRectangle(b, r);
+            g.DrawRectangle(Pens.Gray, r);
+            SizeF sz = g.MeasureString(text, f);
+            g.DrawString(text, f, textBrush,
+                r.X + (r.Width - sz.Width) / 2f,
+                r.Y + (r.Height - sz.Height) / 2f);
+        }
+
+        private void DrawButton(Graphics g, Rectangle r, string text, Brush textBrush)
+        {
+            bool hover = r.Contains(mousePos);
+            using (var b = new SolidBrush(Color.FromArgb(hover ? 120 : 70, 40, 40, 80)))
+                g.FillRectangle(b, r);
+            g.DrawRectangle(Pens.Gray, r);
+            using (var f = new Font("Arial", 7, FontStyle.Bold))
+            {
+                var sz = g.MeasureString(text, f);
+                g.DrawString(text, f, textBrush,
+                    r.X + (r.Width - sz.Width) / 2,
+                    r.Y + (r.Height - sz.Height) / 2);
+            }
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+
+            var sel = satManager.Selected;
+
+            // Prüfen, ob eine gültige Satellitenauswahl vorliegt und die Maus über dem Namen steht
+            if (sel != null && satNameHoverRect.Contains(e.Location) && !string.IsNullOrWhiteSpace(sel.Notes))
+            {
+                // Nur aktualisieren, wenn sich der Mauszeiger neu auf den Namen bewegt hat
+                if (lastHoveredSatName != sel.Name)
+                {
+                    lastHoveredSatName = sel.Name;
+                    satToolTip.Show(sel.Notes, this, e.Location.X + 10, e.Location.Y + 10, 5000); // 5 Sek. anzeigen
+                }
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(lastHoveredSatName))
+                {
+                    lastHoveredSatName = "";
+                    satToolTip.Hide(this);
+                }
+            }
+        }
+
+
+
+
+
+        private void DrawSatelliteInfoBox(Graphics g)
+        {
+            int boxW = 320;
+            int boxH = 155;
+            int margin = 20;
+            int footerY = ClientSize.Height - boxH - margin;
+            satInfoRect = new Rectangle(15, footerY, boxW, boxH);
+
+            using (var bg = new SolidBrush(Color.FromArgb(170, 0, 0, 0)))
+                g.FillRectangle(bg, satInfoRect);
+            g.DrawRectangle(new Pen(Color.FromArgb(100, 255, 255, 255), 1), satInfoRect);
+
+            Font labelFont = new Font("Arial", 8, FontStyle.Bold);
+            Font dataFont = new Font("Consolas", 11, FontStyle.Bold);
+            Font smallFont = new Font("Consolas", 9);
+
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid)
+            {
+                g.DrawString("SATELLITE", labelFont, Brushes.Yellow, 25, footerY + 8);
+                g.DrawString("Rechtsklick hier = Auswahl", smallFont, Brushes.Gray, 25, footerY + 30);
+                return;
+            }
+
+            // Header & Name
+            g.DrawString("SATELLITE", labelFont, Brushes.Black, 26, footerY + 9);
+            g.DrawString("SATELLITE", labelFont, Brushes.Yellow, 25, footerY + 8);
+            g.DrawString(sat.Name, dataFont, Brushes.Lime, 25, footerY + 22);
+
+            // Klickzone/Hoverzone für den Satellitennamen (ca. 180px breit, 20px hoch)
+            satNameHoverRect = new Rectangle(20, footerY + 20, 180, 20);
+
+            // Rechtsbündig auf Höhe des Namens: Restzeit / Countdown
+            DateTime now = DateTime.UtcNow;
+            string timeStr = null;
+            Brush timeBrush = Brushes.White;
+
+            if (sat.Visible)
+            {
+                if (sat.NextLos.HasValue)
+                {
+                    TimeSpan left = sat.NextLos.Value - now;
+                    if (left.TotalSeconds < 0) left = TimeSpan.Zero;
+                    timeStr = $"{(int)left.TotalMinutes:00}:{left.Seconds:00} Min.";
+                    timeBrush = Brushes.Lime;
+                }
+            }
+            else if (sat.NextAos.HasValue)
+            {
+                TimeSpan until = sat.NextAos.Value - now;
+                if (until.TotalMinutes < 60 && until.TotalSeconds > 0)
+                {
+                    timeStr = $"{(int)until.TotalMinutes:00}:{until.Seconds:00} Min.";
+                    timeBrush = (until.TotalMinutes < 15) ? Brushes.Red : Brushes.White;
+                }
+            }
+
+            if (timeStr != null)
+            {
+                using (var timeF = new Font("Consolas", 11, FontStyle.Bold))
+                {
+                    SizeF sz = g.MeasureString(timeStr, timeF);
+                    float tx = satInfoRect.Right - 10 - sz.Width;
+                    float ty = footerY + 22;
+                    g.DrawString(timeStr, timeF, timeBrush, tx, ty);
+                }
+            }
+
+            // Az / El aktuell
+            string azEl = $"Az {sat.Az:000.0}°   El {sat.El:00.0}°";
+            g.DrawString(azEl, dataFont, sat.Visible ? Brushes.Orange : Brushes.Gray, 25, footerY + 44);
+
+            // Höhe + Entfernung (AltKm und RangeKm)
+            g.DrawString($"Alt {sat.AltKm:0} km    Range {sat.RangeKm:0} km", smallFont, Brushes.Cyan, 25, footerY + 66);
+
+            // =========================================================================
+            // FREQUENZ- UND BAKENZEILE (Farblich hervorgehoben)
+            // =========================================================================
+            freqClickRect = new Rectangle(15, footerY + 80, boxW, 22);
+
+            string freq = "";
+            // Standard-Farbe für TP1 (Leuchtendes Gelb/Gold zur Abhebung vom weißen Text)
+            Brush freqBrush = Brushes.Yellow;
+
+            // Modus-String vorbereiten
+            string modeStr = !string.IsNullOrWhiteSpace(sat.Mode) ? $"  {sat.Mode}" : "";
+
+            switch (sat.ActiveTransponder)
+            {
+                case 2: // Zweiter Transponder -> Leuchtendes Magenta/Pink
+                    if (sat.SecondUplinkMHz > 0)
+                        freq = $"UP2 {sat.SecondUplinkMHz:0.000}  DN2 {sat.SecondDownlinkMHz:0.000}";
+                    else if (sat.SecondDownlinkMHz > 0)
+                        freq = $"DN2 {sat.SecondDownlinkMHz:0.000}";
+                    else
+                        freq = "TP2 --.---";
+
+                    freq += modeStr;
+                    freqBrush = Brushes.DeepPink; // Farblicher Unterschied zu TP1
+                    break;
+
+                case 3: // Beacon / BCN -> Hellblau / Cyan
+                    if (sat.BeaconMHz > 0)
+                        freq = $"BCN {sat.BeaconMHz:0.000} MHz";
+                    else
+                        freq = "BCN --.---";
+
+                    if (!string.IsNullOrWhiteSpace(sat.BeaconMode))
+                        freq += $"  {sat.BeaconMode}";
+                    else
+                        freq += modeStr;
+
+                    freqBrush = Brushes.OrangeRed; // Klarer Baken-Farbton
+                    break;
+
+                default: // Transponder 1 (Standard) -> Leuchtendes Gelb
+                    if (sat.UplinkMHz > 0)
+                        freq = $"UP {sat.UplinkMHz:0.000}  DN {sat.DownlinkMHz:0.000}";
+                    else if (sat.DownlinkMHz > 0)
+                        freq = $"DN {sat.DownlinkMHz:0.000}";
+                    else
+                        freq = "TP1 --.---";
+
+                    freq += modeStr;
+                    freqBrush = Brushes.Coral;
+                    break;
+            }
+
+            // Zeile zeichnen
+            g.DrawString(freq, smallFont, freqBrush, 25, footerY + 84);
+           
+
+            // =========================================================================
+            // NÄCHSTER PASS: AOS / LOS (Höhe leicht gestaucht für genügend Platz unten)
+            // =========================================================================
+            if (sat.NextAos.HasValue)
+            {
+                string aosStr = sat.Visible
+                    ? $"AOS: jetzt   Az {sat.NextAosAz:000}°  MaxEl {sat.NextMaxEl:0}°"
+                    : $"AOS: {sat.NextAos.Value:HH:mm} UTC  Az {sat.NextAosAz:000}°  MaxEl {sat.NextMaxEl:0}°";
+
+                string losStr = sat.NextLos.HasValue
+                    ? $"LOS: {sat.NextLos.Value:HH:mm} UTC  Az {sat.NextLosAz:000}°"
+                    : "LOS: –";
+
+                g.DrawString(aosStr, smallFont, Brushes.Yellow, 25, footerY + 104);
+                g.DrawString(losStr, smallFont, Brushes.Yellow, 25, footerY + 120);
+            }
+            else
+            {
+                g.DrawString("AOS: wird berechnet …", smallFont, Brushes.Gray, 25, footerY + 104);
+                g.DrawString("LOS: –", smallFont, Brushes.Gray, 25, footerY + 120);
+            }
+
+            // =========================================================================
+            // FOOTER-STATUSZEILE (AUTO-TRACK ANZEIGE & KLICKZONE)
+            // =========================================================================
+
+            // Klickzone für Auto-Track definieren (ca. 120px breit, 20px hoch)
+            autoTrackClickRect = new Rectangle(15, footerY + 132, 130, 20);
+
+            using (Font statusFont = new Font("Arial", 8, FontStyle.Bold))
+            {
+                if (autoTrack)
+                {
+                    // Leuchtendes Grün für aktives Auto-Tracking
+                    g.DrawString("AUTO-TRACK ●", statusFont, Brushes.Lime, 25, footerY + 136);
+                }
+                else
+                {
+                    // Dezenter Hinweis bei manuellem Modus
+                    g.DrawString("Rechtsklick = Auswahl", statusFont, Brushes.Gray, 25, footerY + 136);
+                }
+            }
+        }
+        
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+
+            if (e.Button == MouseButtons.Left)
+            {
+                var sel = satManager.Selected;
+
+                // 1. Klick auf AUTO-TRACK Schriftzug? (Umschalten / Ausschalten)
+                if (autoTrackClickRect.Contains(e.Location))
+                {
+                    autoTrack = !autoTrack; // Auto-Track ein-/ausschalten
+                    Invalidate();
+                    return;
+                }
+
+                // 2. Klick auf Frequenzzeile (Transponder/Bake umschalten)
+                if (sel != null && freqClickRect.Contains(e.Location))
+                {
+                    bool hasSecond = sel.HasSecondTransponder;
+                    bool hasBeacon = sel.BeaconMHz > 0;
+
+                    int current = sel.ActiveTransponder;
+                    if (current < 1 || current > 3) current = 1;
+
+                    if (current == 1)
+                    {
+                        if (hasSecond) sel.ActiveTransponder = 2;
+                        else if (hasBeacon) sel.ActiveTransponder = 3;
+                        else sel.ActiveTransponder = 1;
+                    }
+                    else if (current == 2)
+                    {
+                        if (hasBeacon) sel.ActiveTransponder = 3;
+                        else sel.ActiveTransponder = 1;
+                    }
+                    else // current == 3
+                    {
+                        sel.ActiveTransponder = 1;
+                    }
+
+                    Invalidate();
+                }
+            }
+        }
+
+        private void DrawDigitalClockAndRotor(Graphics g)
+        {
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+            int boxW = 165;
+            int boxH = 110;
+            int margin = 20;
+            int rectX = w - boxW - margin;
+            int rectY = h - boxH - margin;
+
+            using (var bg = new SolidBrush(Color.FromArgb(170, 0, 0, 0)))
+                g.FillRectangle(bg, rectX, rectY, boxW, boxH);
+            g.DrawRectangle(new Pen(Color.FromArgb(100, 255, 255, 255), 1), rectX, rectY, boxW, boxH);
+
+            Font digitFont = new Font("Consolas", 22, FontStyle.Bold);
+            Font labelFont = new Font("Arial", 8, FontStyle.Bold);
+
+            string timeStr = DateTime.UtcNow.ToString("HH:mm:ss");
+
+            g.DrawString("UTC TIME", labelFont, Brushes.Black, rectX + 11, rectY + 9);
+            g.DrawString("UTC TIME", labelFont, Brushes.Yellow, rectX + 10, rectY + 8);
+            g.DrawString(timeStr, digitFont, Brushes.LimeGreen, rectX + 8, rectY + 20);
+
+            g.DrawLine(new Pen(Color.FromArgb(80, 255, 255, 255)),
+                rectX + 8, rectY + 58, rectX + boxW - 8, rectY + 58);
+
+            g.DrawString("ROTOR BEARING", labelFont, Brushes.Black, rectX + 11, rectY + 63);
+            g.DrawString("ROTOR BEARING", labelFont, Brushes.Yellow, rectX + 10, rectY + 62);
+            g.DrawString($"{actualRotorHeading:000}°", digitFont, Brushes.OrangeRed, rectX + 8, rectY + 75);
+
+            using (Font iconFont = new Font("Segoe UI Symbol", 12))
+            {
+                gearBtnRect = new Rectangle(rectX + boxW - 25, rectY + boxH - 25, 20, 20);
+                g.DrawString("\u2699", iconFont,
+                    gearBtnRect.Contains(mousePos) ? Brushes.White : Brushes.Gray,
+                    gearBtnRect.X, gearBtnRect.Y);
+            }
+        }
+
+        // =====================================================================
+        //  Karte
+        // =====================================================================
+        private void LoadImages()
+        {
+            try
+            {
+                using (Bitmap d = new Bitmap(dayPath))
+                using (Bitmap n = new Bitmap(nightPath))
+                {
+                    imgDay = new Bitmap(d, 1024, 512);
+                    imgNight = new Bitmap(n, 1024, 512);
+                }
+            }
+            catch
+            {
+                imgDay = new Bitmap(1024, 512);
+                imgNight = new Bitmap(1024, 512);
+                using (Graphics g = Graphics.FromImage(imgDay)) g.Clear(Color.RoyalBlue);
+                using (Graphics g = Graphics.FromImage(imgNight)) g.Clear(Color.DarkBlue);
+            }
+        }
+
+        private void UpdateGlobalMap()
+        {
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+            if (w <= 0 || h <= 0 || imgDay == null || imgNight == null) return;
+
+            if (imgBackground != null) imgBackground.Dispose();
+            imgBackground = new Bitmap(w, h);
+
+            DateTime now = DateTime.UtcNow;
+            double decl = 23.44 * Math.Sin(2 * Math.PI / 365.0 * (now.DayOfYear - 81)) * Math.PI / 180.0;
+            double utcH = now.Hour + now.Minute / 60.0 + now.Second / 3600.0;
+            double sunLon = 180 - (utcH * 15.0);
+            if (sunLon > 180) sunLon -= 360;
+            if (sunLon < -180) sunLon += 360;
+            double sunLonRad = sunLon * Math.PI / 180.0;
+
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    var (lat, lon) = PixelToLatLon(x, y, w, h);
+                    double latR = lat * Math.PI / 180.0;
+                    double lonR = lon * Math.PI / 180.0;
+                    double cosZ = Math.Sin(latR) * Math.Sin(decl) +
+                                  Math.Cos(latR) * Math.Cos(decl) * Math.Cos(lonR - sunLonRad);
+
+                    Point srcPx = LatLonToPixel_Raw(lat, lon, imgDay.Width, imgDay.Height);
+                    Color c = (cosZ > 0)
+                        ? imgDay.GetPixel(srcPx.X, srcPx.Y)
+                        : imgNight.GetPixel(srcPx.X, srcPx.Y);
+
+                    double zenith = Math.Acos(Math.Max(-1, Math.Min(1, cosZ))) * 180 / Math.PI;
+                    if (Math.Abs(zenith - 90) < 6)
+                        c = BlendWithYellow(c, (1 - Math.Abs(zenith - 90) / 6.0) * 0.3);
+
+                    imgBackground.SetPixel(x, y, c);
+                }
+            }
+        }
+
+        private Color BlendWithYellow(Color b, double i)
+        {
+            return Color.FromArgb(
+                (int)(b.R + i * (255 - b.R)),
+                (int)(b.G + i * (255 - b.G)),
+                (int)(b.B * (1 - i)));
+        }
+
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            base.OnResizeEnd(e);
+            UpdateGlobalMap();
+            Invalidate();
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (WindowState == FormWindowState.Maximized)
+            {
+                UpdateGlobalMap();
+                Invalidate();
+            }
+        }
+
+        // =====================================================================
+        //  Koordinaten-Hilfen
+        // =====================================================================
+        private (double lat, double lon) LocatorToCoords(string loc)
+        {
+            if (string.IsNullOrEmpty(loc) || loc.Length < 4)
+                return (51.0, 7.0);
+            loc = loc.ToUpper().PadRight(6, 'A');
+            double ln = (loc[0] - 'A') * 20 - 180 + (loc[2] - '0') * 2 + (loc[4] - 'A') / 12.0 + 1.0 / 24.0;
+            double lt = (loc[1] - 'A') * 10 - 90 + (loc[3] - '0') + (loc[5] - 'A') / 24.0 + 1.0 / 48.0;
+            return (lt, ln);
+        }
+
+        private (double lat, double lon) PixelToLatLon(int x, int y, int w, int h)
+        {
+            double lon = ((double)x / w * 360 - 180 + lonOffset + 540) % 360 - 180;
+            double lat = 90 - (double)y / h * 180;
+            return (lat, lon);
+        }
+
+        private Point LatLonToPixel(double lat, double lon, int w, int h)
+        {
+            int x = (int)(((lon - lonOffset + 540) % 360 - 180 + 180) * w / 360.0);
+            int y = (int)((90 - lat) * h / 180.0);
+            return new Point(x, y);
+        }
+
+        private Point LatLonToPixel_Raw(double lat, double lon, int w, int h)
+        {
+            int x = (int)((lon + 180) * (w / 360.0));
+            int y = (int)((90 - lat) * (h / 180.0));
+            x = Math.Max(0, Math.Min(w - 1, x));
+            y = Math.Max(0, Math.Min(h - 1, y));
+            return new Point(x, y);
+        }
+        private void UpdateDopplerDisplay()
+        {
+            dopplerTxHz = 0;
+            dopplerRxHz = 0;
+
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid) return;
+
+            double txRefHz = GetDopplerTxReferenceHz(sat);
+            double rxRefHz = GetDopplerRxReferenceHz(sat);
+
+            if (txRefHz > 0)
+                dopplerTxHz = sat.GetDopplerShiftHz(txRefHz);
+
+            if (rxRefHz > 0)
+                dopplerRxHz = sat.GetDopplerShiftHz(rxRefHz);
+        }
+
+        private double CalculateDistance(double lt1, double ln1, double lt2, double ln2)
+        {
+            double r1 = lt1 * Math.PI / 180, r2 = lt2 * Math.PI / 180;
+            double dLt = r2 - r1, dLn = (ln2 - ln1) * Math.PI / 180;
+            double a = Math.Sin(dLt / 2) * Math.Sin(dLt / 2) +
+                       Math.Cos(r1) * Math.Cos(r2) * Math.Sin(dLn / 2) * Math.Sin(dLn / 2);
+            return 6371 * 2 * Math.Atan2(Math.Sqrt(a), Math.Sqrt(1 - a));
+        }
+
+        private void DrawGreatCircle(Graphics g, double lat1, double lon1, double lat2, double lon2,
+            Color c, float thickness, bool sp, int w, int h)
+        {
+            double d = CalculateDistance(lat1, lon1, lat2, lon2) / 6371.0;
+            if (d < 0.01) return;
+            Point? last = null;
+            using (Pen p = new Pen(c, thickness))
+            {
+                for (int i = 0; i <= 100; i++)
+                {
+                    double f = (double)i / 100;
+                    if (!sp) f = -f * (2 * Math.PI - d) / d;
+                    var res = GetIntermediate(lat1, lon1, lat2, lon2, f);
+                    Point curr = LatLonToPixel(res.Item1, res.Item2, w, h);
+                    if (last.HasValue && Math.Abs(curr.X - last.Value.X) < w / 2)
+                        g.DrawLine(p, last.Value, curr);
+                    last = curr;
+                }
+            }
+        }
+
+        private (double, double) GetIntermediate(double lat1, double lon1, double lat2, double lon2, double f)
+        {
+            double φ1 = lat1 * Math.PI / 180, λ1 = lon1 * Math.PI / 180;
+            double φ2 = lat2 * Math.PI / 180, λ2 = lon2 * Math.PI / 180;
+            double d = 2 * Math.Asin(Math.Sqrt(
+                Math.Pow(Math.Sin((φ2 - φ1) / 2), 2) +
+                Math.Cos(φ1) * Math.Cos(φ2) * Math.Pow(Math.Sin((λ2 - λ1) / 2), 2)));
+            if (d < 1e-10) return (lat1, lon1);
+            double A = Math.Sin((1 - f) * d) / Math.Sin(d);
+            double B = Math.Sin(f * d) / Math.Sin(d);
+            double x = A * Math.Cos(φ1) * Math.Cos(λ1) + B * Math.Cos(φ2) * Math.Cos(λ2);
+            double y = A * Math.Cos(φ1) * Math.Sin(λ1) + B * Math.Cos(φ2) * Math.Sin(λ2);
+            double z = A * Math.Sin(φ1) + B * Math.Sin(φ2);
+            return (Math.Atan2(z, Math.Sqrt(x * x + y * y)) * 180 / Math.PI,
+                    Math.Atan2(y, x) * 180 / Math.PI);
+        }
+
+        private (double lat, double lon) GetPointByDistAndHeading(double lat, double lon, double distKm, double bearing)
+        {
+            double R = 6371.0;
+            double ad = distKm / R;
+            double la1 = lat * Math.PI / 180.0;
+            double lo1 = lon * Math.PI / 180.0;
+            double br = bearing * Math.PI / 180.0;
+            double la2 = Math.Asin(Math.Sin(la1) * Math.Cos(ad) + Math.Cos(la1) * Math.Sin(ad) * Math.Cos(br));
+            double lo2 = lo1 + Math.Atan2(Math.Sin(br) * Math.Sin(ad) * Math.Cos(la1),
+                                          Math.Cos(ad) - Math.Sin(la1) * Math.Sin(la2));
+            return (la2 * 180.0 / Math.PI, lo2 * 180.0 / Math.PI);
+        }
+
+        // =====================================================================
+        //  Rotor
+        // =====================================================================
+        private void StartRotor(double angle)
+        {
+            if (rotorPort == null || !rotorPort.IsOpen) return;
+            targetHeading = angle % 360;
+            if (targetHeading < 0) targetHeading += 360;
+            isRotating = true;
+            rotorUpdateTimer.Interval = 1000;
+            string cmd = string.Format(cmdMove, (int)targetHeading);
+            try { rotorPort.Write(cmd); } catch { }
+        }
+
+        private void QueryRotorPosition()
+        {
+            if (rotorPort == null || !rotorPort.IsOpen) return;
+            try
+            {
+                rotorPort.DiscardInBuffer();
+                rotorPort.Write(cmdQuery);
+                System.Threading.Thread.Sleep(200);
+                string response = rotorPort.ReadExisting();
+                if (!string.IsNullOrEmpty(response) && response.Contains("+"))
+                {
+                    int plus = response.IndexOf('+');
+                    if (response.Length >= plus + 5)
+                    {
+                        string valStr = response.Substring(plus + 1, 4);
+                        if (double.TryParse(valStr, out double val))
+                        {
+                            if (val > 360) val /= 10.0;
+                            actualRotorHeading = val;
+                            SendRotorStatus();
+                            if (isRotating)
+                            {
+                                double diff = Math.Abs(actualRotorHeading - targetHeading);
+                                if (diff > 180) diff = 360 - diff;
+                                if (diff <= 2.0)
+                                {
+                                    isRotating = false;
+                                    rotorUpdateTimer.Interval = 2000;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // =====================================================================
+        //  UDP
+        // =====================================================================
+        private void StartUdpServer()
+        {
+            try
+            {
+                udpClient = new UdpClient(udpPort);
+                udpClient.EnableBroadcast = true;
+                fixedUdpTarget = new IPEndPoint(IPAddress.Parse(udpTargetIp), udpPort);
+                lastUdpSender = new IPEndPoint(IPAddress.Any, 0);
+                Task.Run(() => ReceiveUdpData());
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("UDP Init: " + ex.Message);
+            }
+        }
+
+        private void ReceiveUdpData()
+        {
+            while (true)
+            {
+                try
+                {
+                    IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                    byte[] data = udpClient.Receive(ref ep);
+                    lastUdpSender = ep;
+                    string msg = Encoding.UTF8.GetString(data);
+                    HandleUdpMessage(msg);
+                }
+                catch { }
+            }
+        }
+
+        private void HandleUdpMessage(string msg)
+        {
+            try
+            {
+                if (msg.StartsWith("<"))
+                {
+                    XDocument xml = XDocument.Parse(msg);
+                    var goazi = xml.Descendants("goazi").FirstOrDefault();
+                    if (goazi != null &&
+                        double.TryParse(goazi.Value.Replace(",", "."),
+                            System.Globalization.NumberStyles.Any,
+                            System.Globalization.CultureInfo.InvariantCulture, out double az))
+                    {
+                        SafeStartRotor((int)Math.Round(az));
+                        SendRotorStatus();
+                        return;
+                    }
+                    var azimuth = xml.Descendants("azimuth").FirstOrDefault();
+                    if (azimuth != null && int.TryParse(azimuth.Value, out int az2))
+                    {
+                        if (targetHeading < 0 || Math.Abs(targetHeading - az2) > 1)
+                            SafeStartRotor(az2);
+                        SendRotorStatus();
+                        return;
+                    }
+                    if (xml.Descendants("getazi").Any())
+                        SendRotorStatus();
+                }
+                else if (msg.StartsWith("AZ=") && int.TryParse(msg.Substring(3).Trim(), out int az3))
+                {
+                    SafeStartRotor(az3);
+                    SendRotorStatus();
+                }
+                else if (msg.Contains("GET") || msg.Contains("STATUS"))
+                {
+                    SendRotorStatus();
+                }
+            }
+            catch { }
+        }
+
+        private void SafeStartRotor(int az)
+        {
+            az = Math.Max(0, Math.Min(360, az));
+            if (InvokeRequired)
+                BeginInvoke(new Action(() => StartRotor(az)));
+            else
+                StartRotor(az);
+        }
+
+        private void SendRotorStatus()
+        {
+            try
+            {
+                if (udpClient == null) return;
+                string msg = $"7 @ {(int)Math.Round(actualRotorHeading)}";
+                byte[] data = Encoding.ASCII.GetBytes(msg);
+                var target = new IPEndPoint(IPAddress.Parse(udpTargetIp), 13010);
+                udpClient.Send(data, data.Length, target);
+            }
+            catch { }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // Speichern beim Beenden ausführen
+            SaveConfigToIni();
+
+            base.OnFormClosing(e);
+        }
+        private async void Form1_Load(object sender, EventArgs e)
+        {
+            // 1. TLEs laden / aktualisieren (satManager befüllt dabei seine Satellitenliste)
+            if (satManager != null)
+            {
+                var result = await satManager.EnsureTlesUpToDateAsync();
+                // Optional: result.message loggen
+            }
+
+            // 2. Jetzt erst die vorab geladenen Satelliten zuweisen!
+            ApplyLoadedSatellites();
+
+            // 3. Formular/Karte neu zeichnen
+            Invalidate();
+        }
+
+
+        private void ApplyLoadedSatellites()
+        {
+            System.Diagnostics.Debug.WriteLine($"[CONFIG-DEBUG] ApplyLoadedSatellites aufgerufen.");
+            System.Diagnostics.Debug.WriteLine($"[CONFIG-DEBUG] pendingSelectedSat = '{pendingSelectedSat}'");
+            System.Diagnostics.Debug.WriteLine($"[CONFIG-DEBUG] satManager null? {satManager == null}");
+            System.Diagnostics.Debug.WriteLine($"[CONFIG-DEBUG] satManager.Satellites Anzahl: {satManager?.Satellites?.Count ?? 0}");
+
+            if (satManager == null || satManager.Satellites == null || satManager.Satellites.Count == 0)
+            {
+                System.Diagnostics.Debug.WriteLine("[CONFIG-DEBUG] ABBRUCH: Satellitenliste in satManager ist leer!");
+                return;
+            }
+
+            // 1. displayedSats (angezeigte Satelliten) wiederherstellen
+            if (pendingTrackedSats != null && pendingTrackedSats.Length > 0)
+            {
+                RestoreTrackedSatellites(pendingTrackedSats);
+                System.Diagnostics.Debug.WriteLine($"[CONFIG-DEBUG] displayedSats wiederhergestellt. Anzahl: {displayedSats.Count}");
+            }
+
+            // 2. Gewählten Haupt-Satelliten auswählen
+            if (!string.IsNullOrWhiteSpace(pendingSelectedSat))
+            {
+                System.Diagnostics.Debug.WriteLine($"[CONFIG-DEBUG] Rufe SelectSatelliteByName('{pendingSelectedSat}') auf...");
+                satManager.SelectSatelliteByName(pendingSelectedSat);
+
+                if (satManager.Selected != null)
+                {
+                    satManager.Selected.ActiveTransponder = pendingTransponder;
+                    System.Diagnostics.Debug.WriteLine($"[CONFIG-DEBUG] ERFOLG: satManager.Selected ist jetzt '{satManager.Selected.Name}'");
+
+                    // Sicherstellen, dass der ausgewählte Satellit auch in displayedSats ist
+                    if (!displayedSats.Contains(satManager.Selected))
+                    {
+                        displayedSats.Add(satManager.Selected);
+                    }
+                }
+                else
+                {
+                    System.Diagnostics.Debug.WriteLine($"[CONFIG-DEBUG] FEHLER: satManager.Selected ist nach der Auswahl immer noch null!");
+                }
+            }
+        }
+
+        // =====================================================================
+        //  Config
+        // =====================================================================
+        private void LoadConfig()
+        {
+            string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.ini");
+            if (!File.Exists(path)) return;
+
+            foreach (string line in File.ReadAllLines(path))
+            {
+                if (!line.Contains("=")) continue;
+                string[] p = line.Split(new[] { '=' }, 2);
+                string key = p[0].Trim();
+                string val = p[1].Trim();
+
+                switch (key)
+                {
+                    case "Callsign": myCall = val; break;
+                    case "Locator": homeLocator = val; break;
+                    case "DayImage": dayPath = val; break;
+                    case "NightImage": nightPath = val; break;
+                    case "Port": comPortName = val; break;
+                    case "BaudRate": int.TryParse(val, out comBaudRate); break;
+                    case "QueryCommand": cmdQuery = val.Replace("\\r", "\r"); break;
+                    case "MoveCommand": cmdMove = val.Replace("\\r", "\r"); break;
+                    case "UDPEnabled": udpEnabled = val == "1"; break;
+                    case "UDPPort": int.TryParse(val, out udpPort); break;
+                    case "UDPTargetIP": udpTargetIp = val; break;
+                    case "ElevPort": elevPortName = val; break;
+                    case "ElevBaud": int.TryParse(val, out elevBaudRate); break;
+                    case "ElevQuery": cmdQueryElev = val.Replace("\\r", "\r"); break;
+                    case "ElevMove": cmdMoveElev = val.Replace("\\r", "\r"); break;
+                    case "ElevSamePort": elevSamePort = val == "1"; break;
+
+                    // --- Satelliten & AutoTrack ---
+                    case "SelectedSat": pendingSelectedSat = val; break;
+                    case "ActiveTransponder": int.TryParse(val, out pendingTransponder); break;
+                    case "AutoTrack": autoTrack = val == "1"; break;
+                    case "TrackedSats":
+                        pendingTrackedSats = val.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+                        break;
+
+                    // --- TX ---
+                    case "TxSource":
+                        txSource = val;
+                        break;
+                    case "TxRigctlHost":
+                        txRigctlHost = val;
+                        break;
+                    case "TxRigctlPort":
+                        int.TryParse(val, out txRigctlPort);
+                        break;
+
+                    // --- RX ---
+                    case "RxSource":
+                    case "Source":
+                        rxSource = val;
+                        break;
+                    case "RxUseSameAsTx":
+                    case "UseSameAsTx":
+                        rxUseSameAsTx = (val == "1" || val.Equals("true", StringComparison.OrdinalIgnoreCase));
+                        break;
+                    case "RxRigctlHost":
+                        rxRigctlHost = val;
+                        break;
+                    case "RxRigctlPort":
+                        int.TryParse(val, out rxRigctlPort);
+                        break;
+                    // Alte generische Keys nur noch für RX, wenn kein Tx-Key vorhanden
+                    // (damit alte config.ini nicht bricht)
+                    case "RigctlHost":
+                        // Fallback: wenn TX noch nicht gesetzt, auch TX damit füllen
+                        if (string.IsNullOrEmpty(txRigctlHost) || txRigctlHost == "127.0.0.1")
+                            txRigctlHost = val;
+                        rxRigctlHost = val;
+                        break;
+                    case "RigctlPort":
+                        if (txRigctlPort == 4532)
+                            int.TryParse(val, out txRigctlPort);
+                        int.TryParse(val, out rxRigctlPort);
+                        break;
+                }
+            }
+        }
+
+
+        private void SaveConfigToIni()
+        {
+            try
+            {
+                string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.ini");
+
+                string selectedSatName = satManager?.Selected?.Name ?? "";
+                int activeTransponder = satManager?.Selected?.ActiveTransponder ?? 1;
+
+                string trackedSatsStr = "";
+                if (displayedSats != null && displayedSats.Count > 0)
+                {
+                    var names = displayedSats.Select(s => s.Name);
+                    trackedSatsStr = string.Join(",", names);
+                }
+
+                string content =
+                    $"[User]\nCallsign={myCall}\nLocator={homeLocator}\n\n" +
+                    $"[Paths]\nDayImage={dayPath}\nNightImage={nightPath}\n\n" +
+                    $"[Rotor]\nPort={comPortName}\nBaudRate={comBaudRate}\n" +
+                    $"QueryCommand={cmdQuery.Replace("\r", "\\r")}\n" +
+                    $"MoveCommand={cmdMove.Replace("\r", "\\r")}\n\n" +
+                    $"[UDP]\nUDPEnabled={(udpEnabled ? 1 : 0)}\nUDPPort={udpPort}\nUDPTargetIP={udpTargetIp}\n\n" +
+                    $"[Elevation]\n" +
+                    $"ElevPort={elevPortName}\n" +
+                    $"ElevBaud={elevBaudRate}\n" +
+                    $"ElevQuery={cmdQueryElev.Replace("\r", "\\r")}\n" +
+                    $"ElevMove={cmdMoveElev.Replace("\r", "\\r")}\n" +
+                    $"ElevSamePort={(elevSamePort ? 1 : 0)}\n\n" +
+
+                    $"[Satellites]\n" +
+                    $"SelectedSat={selectedSatName}\n" +
+                    $"ActiveTransponder={activeTransponder}\n" +
+                    $"AutoTrack={(autoTrack ? 1 : 0)}\n" +
+                    $"TrackedSats={trackedSatsStr}\n\n" +
+
+                    $"[TX]\n" +
+                    $"TxSource={txSource}\n" +
+                    $"TxRigctlHost={txRigctlHost}\n" +
+                    $"TxRigctlPort={txRigctlPort}\n\n" +
+
+                    $"[RX]\n" +
+                    $"Source={rxSource}\n" +
+                    $"UseSameAsTx={(rxUseSameAsTx ? 1 : 0)}\n" +
+                    $"RxRigctlHost={rxRigctlHost}\n" +
+                    $"RxRigctlPort={rxRigctlPort}\n";
+
+                File.WriteAllText(path, content);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("INI speichern: " + ex.Message);
+            }
+        }
+
+
+        private void LoadRotorPresets()
+        {
+            rotorPresets.Clear();
+            string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rotator.ini");
+            if (!File.Exists(path)) return;
+            string section = "";
+            foreach (string raw in File.ReadAllLines(path))
+            {
+                string line = raw.Trim();
+                if (string.IsNullOrEmpty(line) || line.StartsWith(";")) continue;
+                if (line.StartsWith("[") && line.EndsWith("]"))
+                {
+                    section = line.Substring(1, line.Length - 2);
+                    rotorPresets[section] = new RotorPreset();
+                    continue;
+                }
+                if (string.IsNullOrEmpty(section)) continue;
+                string[] parts = line.Split(new[] { '=' }, 2);
+                if (parts.Length != 2) continue;
+                var preset = rotorPresets[section];
+                switch (parts[0].Trim().ToLower())
+                {
+                    case "baud": int.TryParse(parts[1], out int b); preset.Baud = b; break;
+                    case "move": preset.MoveCommand = parts[1].Trim(); break;
+                    case "query": preset.QueryCommand = parts[1].Trim(); break;
+                }
+            }
+        }
+
+        private void DrawAzElPanel(Graphics g)
+        {
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+            int boxW = 220;   // schmal
+            int boxH = 140;   // kompakt, aber hoch genug für Skala
+            int margin = 20;
+            int rectX = w - boxW - margin;
+            int rectY = h - boxH - margin;
+
+            using (var bg = new SolidBrush(Color.FromArgb(170, 0, 0, 0)))
+                g.FillRectangle(bg, rectX, rectY, boxW, boxH);
+            g.DrawRectangle(new Pen(Color.FromArgb(100, 255, 255, 255), 1), rectX, rectY, boxW, boxH);
+
+            // Fonts
+            Font labelFont = new Font("Arial", 6, FontStyle.Bold);
+            Font digitFont = new Font("Consolas", 18, FontStyle.Bold);
+            Font scaleFont = new Font("Consolas", 7);
+
+            // UTC – Label direkt über Wert
+            string utc = DateTime.UtcNow.ToString("HH:mm:ss");
+            g.DrawString("UTC", labelFont, Brushes.Yellow, rectX + 8, rectY + 5);
+            g.DrawString(utc, digitFont, Brushes.LimeGreen, rectX + 8, rectY + 15);
+
+            // Azimut – Label direkt über Wert
+            g.DrawString("AZ", labelFont, Brushes.Yellow, rectX + 8, rectY + 50);
+            g.DrawString($"{actualRotorHeading:000}°", digitFont, Brushes.OrangeRed, rectX + 8, rectY + 60);
+
+        
+            // Elevation – Label mit Quelle
+            bool hasElevHardware = elevSamePort
+                || (elevPort != null && elevPort.IsOpen)
+                || !string.IsNullOrWhiteSpace(elevPortName);
+
+            string elLabel;
+            if (hasElevHardware)
+            {
+                if (elevSamePort)
+                    elLabel = $"EL ({comPortName})";      // gleicher Port wie Azimut
+                else
+                    elLabel = $"EL ({elevPortName})";     // z.B. EL (COM7)
+            }
+            else
+            {
+                elLabel = "EL (manuell)";
+            }
+
+            g.DrawString(elLabel, labelFont, Brushes.Yellow, rectX + 8, rectY + 95);
+            g.DrawString($"{actualElevation:00}°", digitFont, Brushes.DeepSkyBlue, rectX + 8, rectY + 105);
+
+            // Vertikale Balkenanzeige mit Hilfslinien
+            int barX = rectX + boxW - 35;
+            int barY = rectY + 20;
+            int barHeight = 110;
+            int barWidth = 14;
+
+            g.FillRectangle(Brushes.Black, barX, barY, barWidth, barHeight);
+            g.DrawRectangle(Pens.White, barX, barY, barWidth, barHeight);
+
+            // Füllung entsprechend Elevation
+            double ratio = actualElevation / 90.0;
+            int fillHeight = (int)(barHeight * ratio);
+            g.FillRectangle(Brushes.DeepSkyBlue, barX, barY + (barHeight - fillHeight), barWidth, fillHeight);
+
+            // Hilfslinien alle 15°
+            for (int deg = 15; deg < 90; deg += 15)
+            {
+                int y = barY + barHeight - (int)(barHeight * (deg / 90.0));
+                g.DrawLine(Pens.Gray, barX - 5, y, barX + barWidth + 5, y);
+                g.DrawString($"{deg}°", scaleFont, Brushes.White, barX - 28, y - 5);
+            }
+
+            // Skalenbeschriftung oben/unten
+            g.DrawString("90°", scaleFont, Brushes.White, barX - 28, barY - 2);
+            g.DrawString("0°", scaleFont, Brushes.White, barX - 20, barY + barHeight - 10);
+
+            // Optional: UP/DOWN‑Buttons nur wenn Elevationsrotor vorhanden
+            if (elevPort != null)
+            {
+                upRect = new Rectangle(rectX + boxW - 60, rectY + 100, 45, 18);
+                downRect = new Rectangle(rectX + boxW - 60, rectY + 125, 45, 18);
+
+                using (var brush = new SolidBrush(Color.FromArgb(80, 0, 120, 255)))
+                {
+                    g.FillRectangle(brush, upRect);
+                    g.FillRectangle(brush, downRect);
+                }
+
+                g.DrawRectangle(Pens.White, upRect);
+                g.DrawRectangle(Pens.White, downRect);
+
+                g.DrawString("▲", new Font("Consolas", 8), Brushes.White, upRect.X + 15, upRect.Y + 2);
+                g.DrawString("▼", new Font("Consolas", 8), Brushes.White, downRect.X + 15, downRect.Y + 2);
+            }
+            // Zahnrad → Einstellungen (auch im Az/El-Panel)
+            using (Font iconFont = new Font("Segoe UI Symbol", 12))
+            {
+                gearBtnRect = new Rectangle(rectX + boxW - 22, rectY + 4, 18, 18);
+                g.DrawString("\u2699", iconFont,
+                    gearBtnRect.Contains(mousePos) ? Brushes.White : Brushes.Gray,
+                    gearBtnRect.X, gearBtnRect.Y);
+            }
+        }
+
+        private void Form1_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (rxController != null)
+            {
+                rxController.FrequencyChanged -= OnRxFrequencyChanged;
+                rxController.ModeChanged -= OnRxModeChanged;
+
+                rxController.Stop();
+                rxController.Dispose();
+                rxController = null;
+            }
+        }
+
+        /// <summary>
+        /// Erzeugt den TX-Controller je nach txSource (Commander / Rigctl)
+        /// und bindet FrequencyChanged + ModeChanged an.
+        /// </summary>
+        private void InitTxController()
+        {
+            // --- alten Controller sauber freigeben ---
+            if (radio != null)
+            {
+                try
+                {
+                    radio.FrequencyChanged -= OnTxFrequencyChanged;
+                }
+                catch { }
+
+                // ModeChanged war bisher eine anonyme Lambda – daher über Hilfs-Handler
+                try
+                {
+                    radio.ModeChanged -= OnTxModeChanged;
+                }
+                catch { }
+
+                try
+                {
+                    // falls IDisposable
+                    if (radio is IDisposable d)
+                        d.Dispose();
+                }
+                catch { }
+
+                radio = null;
+            }
+
+            string source = (txSource ?? "Commander").Trim().ToUpperInvariant();
+
+            switch (source)
+            {
+                case "RIGCTL":
+                    radio = new RigctlTxController(txRigctlHost, txRigctlPort);
+                    break;
+
+                case "COMMANDER":
+                default:
+                    radio = new DxLabCommanderController();
+                    break;
+            }
+
+            if (radio == null)
+                return;
+
+            // --- Events anbinden ---
+            radio.FrequencyChanged += OnTxFrequencyChanged;
+            radio.ModeChanged += OnTxModeChanged;
+
+            // Polling / Listener starten
+            try
+            {
+                radio.StartRadioInfoListener();
+            }
+            catch (Exception ex)
+            {
+                // LastError falls vorhanden
+                try { /* radio.LastError schon gesetzt */ } catch { }
+                System.Diagnostics.Debug.WriteLine($"InitTxController Start: {ex.Message}");
+            }
+
+            Invalidate();
+        }
+
+
+        /// <summary>
+        /// Rufe diese Methode auf, nachdem die INI-Werte eingelesen wurden.
+        /// </summary>
+        private void InitRxController()
+        {
+            if (rxController != null)
+            {
+                rxController.FrequencyChanged -= OnRxFrequencyChanged;
+                rxController.ModeChanged -= OnRxModeChanged;
+                try { rxController.Stop(); } catch { }
+                try { rxController.Dispose(); } catch { }
+                rxController = null;
+            }
+
+            string source = rxSource;
+            if (rxUseSameAsTx)
+                source = "Commander";
+
+            switch ((source ?? "None").Trim().ToUpperInvariant())
+            {
+                case "COMMANDER":
+                    if (radio != null)
+                       
+                        rxController = new CommanderRxAdapter(radio);
+                    break;
+
+                case "RIGCTL":
+                    rxController = new RigctlController(rxRigctlHost, rxRigctlPort);
+                    break;
+
+                case "SDR":
+                case "SDRUNO":
+                case "SDRPLAY":
+                    // später
+                    rxController = null;
+                    break;
+
+                default:
+                    rxController = null;
+                    break;
+            }
+
+            if (rxController != null)
+            {
+                rxController.FrequencyChanged += OnRxFrequencyChanged;
+                rxController.ModeChanged += OnRxModeChanged;
+                rxController.Start();
+            }
+
+            Invalidate();
+        }
+
+        // ---------------------------------------------------------------
+        // Event-Handler für Frequenz- und Modus-Änderungen vom Empfänger
+        // ---------------------------------------------------------------
+
+        private void OnRxFrequencyChanged()
+        {
+            if (!IsHandleCreated) return;
+
+            BeginInvoke(new Action(() =>
+            {
+                displayRxMHz = rxController.CurrentHz / 1e6;
+
+                if (!_updatingFromDoppler && _manualFrequencyChange)
+                {
+                    if (dopplerMode == DopplerMode.RxOnly || dopplerMode == DopplerMode.Fdt)
+                        UpdateDopplerReferenceFromManualRx(satManager.Selected);
+                }
+
+                if (syncVfos && radio != null && !_updatingFromDoppler && _manualFrequencyChange)
+                {
+                    _ignoreRadioInfoUntil = DateTime.UtcNow.AddSeconds(2);
+                    radio.SetFrequencyHz(rxController.CurrentHz);
+
+                    if (!string.IsNullOrEmpty(rxController.CurrentMode))
+                        radio.SetMode(rxController.CurrentMode);
+                }
+
+                Invalidate();
+            }));
+        }
+
+        private void OnTxFrequencyChanged()
+        {
+            if (!IsHandleCreated) return;
+
+            BeginInvoke(new Action(() =>
+            {
+                displayTxMHz = radio.CurrentHz / 1e6;
+
+                if (!_updatingFromDoppler && _manualFrequencyChange)
+                {
+                    if (dopplerMode == DopplerMode.TxOnly || dopplerMode == DopplerMode.Fdt)
+                        UpdateDopplerReferenceFromManualTx(satManager.Selected);
+                }
+
+                if (syncVfos && rxController != null && !_updatingFromDoppler && _manualFrequencyChange)
+                {
+                    rxController.SetFrequencyHz(radio.CurrentHz);
+
+                    if (!string.IsNullOrEmpty(radio.CurrentMode))
+                        rxController.SetMode(radio.CurrentMode);
+                }
+
+                Invalidate();
+            }));
+        }
+
+        //private void OnRxFrequencyChanged()
+        //{
+        //    if (!IsHandleCreated)
+        //        return;
+
+        //    BeginInvoke(new Action(() =>
+        //    {
+        //        if (rxController == null)
+        //            return;
+
+        //        displayRxMHz = rxController.CurrentHz / 1e6;
+
+        //        // Änderung kam vom Doppler → nicht synchronisieren
+        //        if (_dopplerUpdating || _updatingFromDoppler)
+        //        {
+        //            Invalidate();
+        //            return;
+        //        }
+
+        //        // Änderung kam von unserer eigenen Sync-Funktion → Rekursion vermeiden
+        //        if (_syncUpdating)
+        //        {
+        //            Invalidate();
+        //            return;
+        //        }
+
+        //        // RX Only: TX bleibt unangetastet
+        //        if (dopplerMode == DopplerMode.RxOnly)
+        //        {
+        //            Invalidate();
+        //            return;
+        //        }
+
+        //        // Sync an → TX über Transponderbeziehung nachführen
+        //        if (syncVfos)
+        //            ApplySyncFromRxToTx();
+
+        //        Invalidate();
+        //    }));
+        //}
+
+        //private void OnTxFrequencyChanged()
+        //{
+        //    if (!IsHandleCreated)
+        //        return;
+
+        //    BeginInvoke(new Action(() =>
+        //    {
+        //        if (radio == null)
+        //            return;
+
+        //        displayTxMHz = radio.CurrentHz / 1e6;
+
+        //        // Änderung kam vom Doppler
+        //        if (_dopplerUpdating || _updatingFromDoppler)
+        //        {
+        //            Invalidate();
+        //            return;
+        //        }
+
+        //        // Änderung kam von unserer Sync-Funktion
+        //        if (_syncUpdating)
+        //        {
+        //            Invalidate();
+        //            return;
+        //        }
+
+        //        // Sync an → RX über Transponderbeziehung nachführen
+        //        if (syncVfos)
+        //            ApplySyncFromTxToRx();
+
+        //        Invalidate();
+        //    }));
+        //}
+
+
+        private void OnRxModeChanged()
+        {
+            if (!IsHandleCreated) return;
+
+            BeginInvoke(new Action(() =>
+            {
+                rxMode = rxController.CurrentMode;
+                Invalidate();
+            }));
+        }
+        private void OnTxModeChanged()
+        {
+            if (!IsHandleCreated) return;
+
+            BeginInvoke(new Action(() =>
+            {
+                if (DateTime.UtcNow < _ignoreRadioInfoUntil) return;
+
+                if (radio != null && !string.IsNullOrEmpty(radio.CurrentMode))
+                    txMode = radio.CurrentMode;
+
+                // rxMode hier NICHT setzen
+                Invalidate();
+            }));
+        }
+
+        private void ShowSettingsDialog()
+        {
+            Form f = new Form
+            {
+                Width = 480,
+                Height = 750,
+                Text = "⚙ DX Sat Tracker – Konfiguration",
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                BackColor = Color.WhiteSmoke,
+                AutoScroll = true,
+                
+
+            };
+
+            string tCall = myCall, tLoc = homeLocator, tPort = comPortName;
+            string tDay = dayPath, tNight = nightPath;
+            int tBaud = comBaudRate;
+            string tQ = cmdQuery, tM = cmdMove;
+            bool tUdp = udpEnabled;
+            int tUdpPort = udpPort;
+            string tUdpIp = udpTargetIp;
+            int y = 20;
+
+            void Header(string title)
+            {
+                f.Controls.Add(new Label
+                {
+                    Text = title,
+                    Left = 15,
+                    Top = y,
+                    Width = 400,
+                    Height = 18,
+                    Font = new Font("Arial", 9, FontStyle.Bold),
+                    ForeColor = Color.Navy
+                });
+                y += 22;
+            }
+
+            TextBox Add(string label, string val, Action<string> set, bool file = false)
+            {
+                f.Controls.Add(new Label { Text = label, Left = 25, Top = y + 4, Width = 110 });
+                var tb = new TextBox { Text = val, Left = 140, Top = y, Width = file ? 250 : 290 };
+                tb.TextChanged += (s, e) => set(tb.Text);
+                f.Controls.Add(tb);
+                if (file)
+                {
+                    var btn = new Button { Text = "...", Left = 395, Top = y - 1, Width = 40, Height = 24 };
+                    btn.Click += (s, e) =>
+                    {
+                        using (var ofd = new OpenFileDialog { Filter = "Bilder|*.jpg;*.png;*.bmp" })
+                            if (ofd.ShowDialog() == DialogResult.OK) tb.Text = ofd.FileName;
+                    };
+                    f.Controls.Add(btn);
+                }
+                y += 28;
+                return tb;
+            }
+
+            Header("Benutzer & Standort");
+            Add("Callsign:", tCall, v => tCall = v);
+            Add("Locator:", tLoc, v => tLoc = v);
+
+            Header("Rotor");
+            f.Controls.Add(new Label { Text = "Rotor Typ:", Left = 25, Top = y, Width = 110 });
+            var cb = new ComboBox
+            {
+                Left = 140,
+                Top = y,
+                Width = 290,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            cb.Items.Add("--- wählen ---");
+            foreach (var k in rotorPresets.Keys) cb.Items.Add(k);
+            cb.SelectedIndex = 0;
+            f.Controls.Add(cb);
+            y += 28;
+
+            var tbBaud = Add("COM Port:", tPort, v => tPort = v);
+            var tbB = Add("Baudrate:", tBaud.ToString(), v => int.TryParse(v, out tBaud));
+            var tbQ = Add("Query Cmd:", tQ.Replace("\r", "\\r"), v => tQ = v.Replace("\\r", "\r"));
+            var tbM = Add("Move Cmd:", tM.Replace("\r", "\\r"), v => tM = v.Replace("\\r", "\r"));
+
+            cb.SelectedIndexChanged += (s, e) =>
+            {
+                if (cb.SelectedIndex <= 0) return;
+                var p = rotorPresets[cb.SelectedItem.ToString()];
+                tBaud = p.Baud; tQ = p.QueryCommand.Replace("\\r", "\r"); tM = p.MoveCommand.Replace("\\r", "\r");
+                tbB.Text = tBaud.ToString();
+                tbQ.Text = p.QueryCommand;
+                tbM.Text = p.MoveCommand;
+            };
+
+            Header("Kartenbilder (BlueMarble / BlackMarble)");
+            Add("Tag-Bild:", tDay, v => tDay = v, true);
+            Add("Nacht-Bild:", tNight, v => tNight = v, true);
+
+            Header("UDP");
+            var chk = new CheckBox { Text = "UDP aktiv", Left = 140, Top = y, Checked = tUdp };
+            chk.CheckedChanged += (s, e) => tUdp = chk.Checked;
+            f.Controls.Add(chk);
+            y += 28;
+            Add("UDP Port:", tUdpPort.ToString(), v => int.TryParse(v, out tUdpPort));
+            Add("UDP Target IP:", tUdpIp, v => tUdpIp = v);
+
+            string tElevPort = elevPortName;
+            int tElevBaud = elevBaudRate;
+            string tElevQ = cmdQueryElev;
+            string tElevM = cmdMoveElev;
+            bool tElevSame = elevSamePort;
+
+            Header("Elevation (optional)");
+            var chkSame = new CheckBox
+            {
+                Text = "Gleicher COM-Port wie Azimut",
+                Left = 140,
+                Top = y,
+                Width = 280,
+                Checked = tElevSame
+            };
+            chkSame.CheckedChanged += (s, e) => tElevSame = chkSame.Checked;
+            f.Controls.Add(chkSame);
+            y += 28;
+
+            Add("Elev COM:", tElevPort, v => tElevPort = v);
+            Add("Elev Baud:", tElevBaud.ToString(), v => int.TryParse(v, out tElevBaud));
+            Add("Elev Query:", tElevQ.Replace("\r", "\\r"), v => tElevQ = v.Replace("\\r", "\r"));
+            Add("Elev Move:", tElevM.Replace("\r", "\\r"), v => tElevM = v.Replace("\\r", "\r"));
+            // ========== TX ==========
+            Header("TX-Sender");
+
+            f.Controls.Add(new Label { Text = "TX-Quelle:", Left = 25, Top = y + 4, Width = 110 });
+            var cbTx = new ComboBox
+            {
+                Left = 140,
+                Top = y,
+                Width = 200,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            cbTx.Items.AddRange(new[] { "Commander", "Rigctl" });
+            // SelectedItem nur setzen, wenn der Wert in der Liste ist
+            if (cbTx.Items.Contains(txSource))
+                cbTx.SelectedItem = txSource;
+            else
+                cbTx.SelectedIndex = 0;
+            cbTx.SelectedIndexChanged += (s, e) =>
+            {
+                if (cbTx.SelectedItem != null)
+                    txSource = cbTx.SelectedItem.ToString();
+            };
+            f.Controls.Add(cbTx);
+            y += 28;
+
+            // lokale Kopien für Host/Port (werden erst beim Speichern übernommen)
+            string tTxHost = txRigctlHost;
+            int tTxPort = txRigctlPort;
+            string tRxHost = rxRigctlHost;
+            int tRxPort = rxRigctlPort;
+
+            Add("TX Rigctl Host:", tTxHost, v => tTxHost = v);
+            Add("TX Rigctl Port:", tTxPort.ToString(), v => int.TryParse(v, out tTxPort));
+
+            // ========== RX ==========
+            Header("RX-Empfänger");
+
+            var chkRxSame = new CheckBox
+            {
+                Text = "RX über denselben Controller wie TX",
+                Left = 140,
+                Top = y,
+                Width = 300,
+                Checked = rxUseSameAsTx
+            };
+            // Achtung: Variable heißt hier wieder chkSame – ggf. umbenennen wenn Konflikt
+            chkSame.CheckedChanged += (s, e) => rxUseSameAsTx = chkSame.Checked;
+            f.Controls.Add(chkSame);
+            y += 28;
+
+            f.Controls.Add(new Label { Text = "RX-Quelle:", Left = 25, Top = y + 4, Width = 110 });
+            var cbRx = new ComboBox
+            {
+                Left = 140,
+                Top = y,
+                Width = 200,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            cbRx.Items.AddRange(new[] { "None", "Commander", "Rigctl", "SDR" });
+            if (cbRx.Items.Contains(rxSource))
+                cbRx.SelectedItem = rxSource;
+            else
+                cbRx.SelectedIndex = 0;
+            cbRx.SelectedIndexChanged += (s, e) =>
+            {
+                if (cbRx.SelectedItem != null)
+                    rxSource = cbRx.SelectedItem.ToString();
+            };
+            f.Controls.Add(cbRx);
+            y += 28;
+
+            Add("RX Rigctl Host:", tRxHost, v => tRxHost = v);
+            Add("RX Rigctl Port:", tRxPort.ToString(), v => int.TryParse(v, out tRxPort));
+
+            var btnSave = new Button
+            {
+                Text = "Speichern & Neustart",
+                Left = 140,
+                Top = y + 15,
+                Width = 180,
+                Height = 35,
+                BackColor = Color.LightGreen,
+                FlatStyle = FlatStyle.Flat
+            };
+            btnSave.Click += (s, e) =>
+            {
+                myCall = tCall; homeLocator = tLoc; comPortName = tPort;
+                dayPath = tDay; nightPath = tNight; comBaudRate = tBaud;
+                cmdQuery = tQ; cmdMove = tM; udpEnabled = tUdp;
+                udpPort = tUdpPort; udpTargetIp = tUdpIp;
+
+                elevPortName = tElevPort;
+                elevBaudRate = tElevBaud;
+                cmdQueryElev = tElevQ;
+                cmdMoveElev = tElevM;
+                elevSamePort = tElevSame;
+
+                // TX / RX Rigctl-Werte übernehmen
+                txRigctlHost = tTxHost;
+                txRigctlPort = tTxPort;
+                rxRigctlHost = tRxHost;
+                rxRigctlPort = tRxPort;
+                // txSource / rxSource / rxUseSameAsTx werden schon live in den Combo/Checkbox-Handlern gesetzt
+
+                SaveConfigToIni();
+                Application.Restart();
+            };
+            f.Controls.Add(btnSave);
+            f.ShowDialog();
+            //    Header("RX-Empfänger");
+
+            //    // Checkbox „wie TX“
+            //   chkSame = new CheckBox
+            //    {
+            //        Text = "RX über denselben Commander wie TX",
+            //        Left = 140,
+            //        Top = y,
+            //        Width = 300,
+            //        Checked = rxUseSameAsTx
+            //    };
+            //    chkSame.CheckedChanged += (s, e) =>
+            //    {
+            //        rxUseSameAsTx = chkSame.Checked;
+            //        // optional: andere Controls enablen/disablen
+            //    };
+            //    f.Controls.Add(chkSame);
+            //    y += 28;
+
+            //    // Dropdown Source (nur sichtbar/aktiv wenn nicht „wie TX“)
+            //    f.Controls.Add(new Label { Text = "RX-Quelle:", Left = 25, Top = y + 4, Width = 110 });
+            //    var cbRx = new ComboBox
+            //    {
+            //        Left = 140,
+            //        Top = y,
+            //        Width = 200,
+            //        DropDownStyle = ComboBoxStyle.DropDownList
+            //    };
+            //    cbRx.Items.AddRange(new[] { "None", "Commander", "Rigctl", "SDR" });
+            //    cbRx.SelectedItem = rxSource;
+            //    cbRx.SelectedIndexChanged += (s, e) => rxSource = cbRx.SelectedItem.ToString();
+            //    f.Controls.Add(cbRx);
+            //    y += 28;
+
+            //    // Rigctl-Einstellungen (später ein-/ausblendbar)
+            //    Add("Rigctl Host:", rxRigctlHost, v => rxRigctlHost = v);
+            //    Add("Rigctl Port:", rxRigctlPort.ToString(), v => int.TryParse(v, out rxRigctlPort));
+
+
+
+            //    var btnSave = new Button
+            //    {
+            //        Text = "Speichern & Neustart",
+            //        Left = 140,
+            //        Top = y + 15,
+            //        Width = 180,
+            //        Height = 35,
+            //        BackColor = Color.LightGreen,
+            //        FlatStyle = FlatStyle.Flat
+            //    };
+            //    btnSave.Click += (s, e) =>
+            //    {
+            //        myCall = tCall; homeLocator = tLoc; comPortName = tPort;
+            //        dayPath = tDay; nightPath = tNight; comBaudRate = tBaud;
+            //        cmdQuery = tQ; cmdMove = tM; udpEnabled = tUdp;
+            //        udpPort = tUdpPort; udpTargetIp = tUdpIp;
+
+            //        elevPortName = tElevPort;
+            //        elevBaudRate = tElevBaud;
+            //        cmdQueryElev = tElevQ;
+            //        cmdMoveElev = tElevM;
+            //        elevSamePort = tElevSame;
+
+
+            //        SaveConfigToIni();
+            //        Application.Restart();
+            //    };
+            //    f.Controls.Add(btnSave);
+            //    f.ShowDialog();
+           }
+            private void ApplyTransponderFrequencies(bool setUplink = true)
+        {
+            if (radio == null) return;
+
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid)
+            {
+                this.Text = $"DX Sat Tracker – {myCall}  |  Kein Satellit";
+                return;
+            }
+
+            double uplink = 0;
+            double downlink = 0;
+            bool isBeacon = false;
+            string label = "";
+
+            switch (sat.ActiveTransponder)
+            {
+                case 2: // zweiter Transponder
+                    uplink = sat.SecondUplinkMHz;
+                    downlink = sat.SecondDownlinkMHz;
+                    label = "TP2";
+                    break;
+
+                case 3: // Bake
+                    uplink = 0;
+                    downlink = sat.BeaconMHz;
+                    isBeacon = true;
+                    label = "BCN";
+                    break;
+
+                default: // TP1
+                    uplink = sat.UplinkMHz;
+                    downlink = sat.DownlinkMHz;
+                    label = "TP1";
+                    break;
+            }
+
+            // ----- Bake -----
+            if (isBeacon)
+            {
+                if (downlink > 0)
+                {
+                    // Bake auf TX
+                    radio.SetFrequencyMHz(downlink);
+
+                    // Bake auch auf RX (falls Controller vorhanden)
+                    if (rxController != null)
+                        rxController.SetFrequencyHz(downlink * 1_000_000.0);
+
+                    this.Text = $"DX Sat Tracker – {myCall}  |  {label} {downlink:0.000} MHz";
+                }
+                else
+                {
+                    this.Text = $"DX Sat Tracker – {myCall}  |  {label} ohne Frequenz";
+                }
+
+                Invalidate();
+                return;
+            }
+
+            // ----- Normaler Transponder -----
+            if (setUplink)
+            {
+                // Linksklick → TX = Uplink, RX = Downlink
+                if (uplink > 0)
+                {
+                    radio.SetFrequencyMHz(uplink);
+                }
+
+                if (rxController != null && downlink > 0)
+                {
+                    rxController.SetFrequencyHz(downlink * 1_000_000.0);
+                }
+
+                if (uplink > 0 || downlink > 0)
+                {
+                    this.Text = $"DX Sat Tracker – {myCall}  |  " +
+                                $"TX←{label} UP {(uplink > 0 ? uplink.ToString("0.000") : "—")}  " +
+                                $"RX←DN {(downlink > 0 ? downlink.ToString("0.000") : "—")}";
+                }
+                else
+                {
+                    this.Text = $"DX Sat Tracker – {myCall}  |  {label}: keine Frequenzen";
+                }
+            }
+            else
+            {
+                // Rechtsklick → TX = Downlink, RX = Downlink
+                if (downlink > 0)
+                {
+                    radio.SetFrequencyMHz(downlink);
+
+                    if (rxController != null)
+                        rxController.SetFrequencyHz(downlink * 1_000_000.0);
+
+                    this.Text = $"DX Sat Tracker – {myCall}  |  TX/RX ← {label} DN {downlink:0.000} MHz";
+                }
+                else
+                {
+                    this.Text = $"DX Sat Tracker – {myCall}  |  {label}: kein Downlink";
+                }
+            }
+
+            Invalidate();
+        }
+
+        private void ApplyBeaconFrequency()
+        {
+            if (radio == null) return;
+
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid || sat.BeaconMHz <= 0)
+            {
+                this.Text = $"DX Sat Tracker – {myCall}  |  Keine Bake";
+                return;
+            }
+
+            // Bake auf TX
+            radio.SetFrequencyMHz(sat.BeaconMHz);
+
+            // Bake auch auf RX
+            if (rxController != null)
+                rxController.SetFrequencyHz(sat.BeaconMHz * 1_000_000.0);
+
+            this.Text = $"DX Sat Tracker – {myCall}  |  BCN {sat.BeaconMHz:0.000} MHz";
+            Invalidate();
+        }
+
+   
+
+        private double GetDopplerCorrectedTxHz(AmateurSatellite sat)
+        {
+            if (sat == null || !sat.IsValid) return 0;
+
+            double refHz = GetDopplerTxReferenceHz(sat);
+            if (refHz <= 0) return 0;
+
+            return refHz - sat.GetDopplerShiftHz(refHz);
+        }
+
+        private double GetDopplerCorrectedRxHz(AmateurSatellite sat)
+        {
+            if (sat == null || !sat.IsValid) return 0;
+
+            double refHz = GetDopplerRxReferenceHz(sat);
+            if (refHz <= 0) return 0;
+
+            return refHz + sat.GetDopplerShiftHz(refHz);
+        }
+
+        /// <summary>
+        /// Liefert Uplink (TX) und Downlink (RX) des aktuell im Sat-Info
+        /// gemeinten Transponders bzw. der Bake.
+        /// </summary>
+        private bool TryGetSelectedSatFrequencies(out double uplinkMHz, out double downlinkMHz, out bool isBeacon)
+        {
+            uplinkMHz = 0;
+            downlinkMHz = 0;
+            isBeacon = false;
+
+            var sat = satManager.Selected;
+            if (sat == null || !sat.IsValid)
+                return false;
+
+            // Mehrere Transponder vorhanden?
+            if (sat.Transponders != null && sat.Transponders.Count > 0)
+            {
+                int idx = selectedTransponderIndex;
+                if (idx < 0 || idx >= sat.Transponders.Count)
+                    idx = 0;
+
+                var tp = sat.Transponders[idx];
+                uplinkMHz = tp.UplinkMHz;
+                downlinkMHz = tp.DownlinkMHz;
+                isBeacon = tp.IsBeacon;
+                currentSatFreqKind = isBeacon ? SatFreqKind.Beacon : SatFreqKind.Transponder;
+                return downlinkMHz > 0 || uplinkMHz > 0;
+            }
+
+            // Fallback: einzelne Felder am Satelliten
+            uplinkMHz = sat.UplinkMHz;
+            downlinkMHz = sat.DownlinkMHz;
+            // Bake erkennen (kein Uplink, nur Downlink – oder Mode enthält "Beacon"/"Bake")
+            isBeacon = uplinkMHz <= 0 && downlinkMHz > 0
+                       || (!string.IsNullOrEmpty(sat.Mode) &&
+                           (sat.Mode.IndexOf("beacon", StringComparison.OrdinalIgnoreCase) >= 0
+                            || sat.Mode.IndexOf("bake", StringComparison.OrdinalIgnoreCase) >= 0));
+            currentSatFreqKind = isBeacon ? SatFreqKind.Beacon : SatFreqKind.Transponder;
+            return downlinkMHz > 0 || uplinkMHz > 0;
+        }
+
+        private List<AmateurSatellite> GetSatsToDraw()
+        {
+            // Wenn Auswahl leer → Selected oder erste Satelliten anzeigen
+            if (displayedSats != null && displayedSats.Count > 0)
+                return displayedSats;
+
+            var fallback = new List<AmateurSatellite>();
+            if (satManager.Selected != null)
+                fallback.Add(satManager.Selected);
+            else if (satManager.Satellites.Count > 0)
+                fallback.AddRange(satManager.Satellites.Take(MaxDisplayedSats));
+            return fallback;
+        }
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            satUpdateTimer?.Stop();
+            tleCheckTimer?.Stop();
+            rotorUpdateTimer?.Stop();
+            try { rotorPort?.Close(); } catch { }
+            // Elev nur schließen, wenn es ein separater Port ist
+            if (!elevSamePort)
+            {
+                try { elevPort?.Close(); } catch { }
+            }
+            try { udpClient?.Close(); } catch { }
+            try { _udp?.Dispose(); } catch { }
+            try { _tcp?.Dispose(); } catch { }
+            try { radio?.Dispose(); } catch { }
+            {}
+
+            base.OnFormClosed(e);
+        }
+    }
+
+   
+
+    public class RotorPreset
+    {
+        public int Baud { get; set; }
+        public string MoveCommand { get; set; }
+        public string QueryCommand { get; set; }
+    }
+    public class TransponderInfo
+    {
+        public string Name { get; set; }      // z.B. "V/U", "Bake"
+        public double UplinkMHz { get; set; }
+        public double DownlinkMHz { get; set; }
+        public bool IsBeacon { get; set; }
+        public string Mode { get; set; }
+    }
+}
